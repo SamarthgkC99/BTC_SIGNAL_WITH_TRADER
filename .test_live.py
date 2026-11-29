@@ -26,9 +26,6 @@ d = events[events["signal_side"] != 0]
 chk("study is sorted oldest -> newest", events["event_time"].is_monotonic_increasing,
     f"{len(events)} events from {source}")
 chk("there is at least one defined signal", not d.empty)
-chk("the study carries an EMA20", "ema20" in dfi and int(dfi["ema20"].notna().sum()) > 0,
-    f"{dfi['ema20'].iloc[-1]:,.2f} on the last closed candle")
-chk("EMA length is 20", signals.EMA_LENGTH == 20)
 chk("the signal-age setting is gone", "max_signal_age_bars" not in S)
 newest = d.sort_values("event_time").iloc[-1]
 chk("newest signal is the last row by candle close", newest["event_time"] == d["event_time"].max())
@@ -106,7 +103,7 @@ chk("worker trades a 45-candle-old in-window signal", [t["side"] for t in st_o["
 st_rep = engine.new_state(S)
 engine._consider(st_rep, S, mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=6),
                  BASE, IV, "test", quote)
-st_rep["trades"][0].update(status="CLOSED", exit_reason="EMA20", exit_time=BASE.isoformat(), exit_price=58800.0)
+st_rep["trades"][0].update(status="CLOSED", exit_reason="REVERSED", exit_time=BASE.isoformat(), exit_price=58800.0)
 engine._consider(st_rep, S, mk("Bearish", "Bearish rejection (candidate)", 1, minutes_ago=1),
                  BASE, IV, "test", quote)
 chk("the same direction may be traded again after the last trade closed",
@@ -155,7 +152,7 @@ st_stop["trades"][0]["mode"] = "TEST"
 engine.process(st_stop, S, closed, events, source, quote)
 _t0 = st_stop["trades"][0]
 chk("an older TEST-lane trade is adopted by worker cycle, not killed by the removed test lane",
-    _t0["mode"] == "WINDOW" and _t0.get("exit_reason") != "STOPPED",   # live candles may still hit the EMA20
+    _t0["mode"] == "WINDOW" and _t0.get("exit_reason") != "STOPPED",   # live candles can still reach the 23:00 close
     f"{_t0['mode']} / {_t0['status']} / {_t0.get('exit_reason')}")
 
 # ---------------------------------------------------------------- the daily window cap comes from settings
@@ -181,7 +178,7 @@ st_force["trades"] = [dict(t) for t in st_cap["trades"]]
 st_force["next_id"] = 9
 st_force["trades"].append(engine.build_trade(
     9, S_cap, -1, third["pattern"], "Bearish", False, pd.Timestamp(third["level_time"]).isoformat(),
-    third["level_price"], BASE.isoformat(), BASE.isoformat(), 59000.0, "test", "WINDOW", "manual", ema_entry=59100.0))
+    third["level_price"], BASE.isoformat(), BASE.isoformat(), 59000.0, "test", "WINDOW", "manual"))
 chk("a forced trade does not use up the cap",
     engine.auto_trades_on(st_force, engine.ist_date(BASE)) == 2,
     engine.auto_trades_on(st_force, engine.ist_date(BASE)))
@@ -260,71 +257,50 @@ S_filter = dict(S, allowed_origins="Bullish")
 chk("Force still obeys the origin filter",
     engine.manual_entry_reason(engine.new_state(S_filter), S_filter, bear, -1, BASE, IV, quote) is not None)
 
-# ---------------------------------------------------------------- EMA20 exit
+# ---------------------------------------------------------------- exits: flip, stop, window end
 def candles(closes, start=pd.Timestamp("2026-11-24T09:00:00Z")):
     idx = pd.date_range(start, periods=len(closes), freq="5min", tz="UTC")
     return pd.DataFrame({"open_time": idx, "open": closes, "high": closes, "low": closes, "close": closes})
 
 
-def ema_exit(closes, side, entry_idx, entry_price):
+def trade_exit(closes, side=1, entry_idx=0, entry_price=100.0, window_end=None, trigger="auto"):
     """Build a trade entered at candle `entry_idx` and run the real exit pass over it."""
     f = candles(closes)
-    t = engine.build_trade(1, S, side, "Bearish rejection (candidate)" if side < 0 else "Bullish rejection (candidate)",
-                           "Bearish" if side < 0 else "Bullish", False, f["open_time"].iloc[0].isoformat(), 100.0,
+    t = engine.build_trade(1, S, side, "Bullish rejection (candidate)" if side > 0 else "Bearish rejection (candidate)",
+                           "Bullish" if side > 0 else "Bearish", False, f["open_time"].iloc[0].isoformat(), 100.0,
                            f["open_time"].iloc[entry_idx].isoformat(),
-                           (f["open_time"].iloc[entry_idx] + IV).isoformat(), entry_price, "test", "WINDOW")
-    t["window_end"] = None
+                           (f["open_time"].iloc[entry_idx] + IV).isoformat(), entry_price, "test", "WINDOW",
+                           trigger)
+    t["window_end"] = window_end
     st = engine.new_state(S)
     st["trades"].append(t)
     engine._process_exits(st, f, IV)
     return t
 
 
-flat = [100.0] * 25
-print(f"     EMA20 with 25 flat 100 candles and one 105 print: "
-      f"{signals.add_ema(candles(flat + [105.0]))['ema20'].iloc[-1]:,.2f}")
+t = trade_exit([100.0, 101.0, 99.0, 102.0, 95.0])
+chk("a trade with no exit signal keeps running (no moving-average exit)", t["status"] == "OPEN",
+    t.get("exit_reason") or "open")
 
-# The protector is active from the entry candle, whichever side of the EMA20 the entry was on.
-t = ema_exit(flat + [105.0, 106.0, 95.0], -1, 25, 105.0)
-chk("a SELL entered above the EMA20 is cut on the first close above it (armed from entry)",
-    t["exit_reason"] == "EMA20" and abs(t["exit_price"] - 106.0) < 1e-9 and t["ema_entry_side"] == 1,
-    f"{t.get('exit_reason')} @ {t.get('exit_price')} · entry side {t['ema_entry_side']}")
-
-# A move the trade is riding is still held: the crossing through the EMA is not an exit.
-t = ema_exit(flat + [105.0, 95.0, 104.0], -1, 25, 105.0)
-chk("a SELL that crossed down through the EMA20 exits on the first close back above it",
-    t["exit_reason"] == "EMA20" and abs(t["exit_price"] - 104.0) < 1e-9,
+closes = [100.0] * 49 + [123.0]
+wend = (pd.Timestamp("2026-11-24T09:00:00Z") + 50 * IV).isoformat()
+t = trade_exit(closes, window_end=wend)
+chk("a position is closed at the 23:00 IST window end",
+    t["exit_reason"] == "WINDOW_END" and abs(t["exit_price"] - 123.0) < 1e-9,
     f"{t.get('exit_reason')} @ {t.get('exit_price')}")
 
-# The mirror for a BUY.
-t = ema_exit(flat + [95.0, 96.0, 103.0], 1, 25, 95.0)
-chk("a BUY entered below the EMA20 is cut on the first close below it (armed from entry)",
-    t["exit_reason"] == "EMA20" and abs(t["exit_price"] - 96.0) < 1e-9 and t["ema_entry_side"] == -1,
-    f"{t.get('exit_reason')} @ {t.get('exit_price')} · entry side {t['ema_entry_side']}")
-
-t = ema_exit(flat + [95.0, 103.0, 95.0], 1, 25, 95.0)
-chk("a BUY that crossed up through the EMA20 exits on the first close back below it",
-    t["exit_reason"] == "EMA20" and abs(t["exit_price"] - 95.0) < 1e-9,
-    f"{t.get('exit_reason')} @ {t.get('exit_price')}")
-
-# Entries already on their own side of the EMA exit on the first close against them.
-t = ema_exit(flat + [95.0, 96.0, 103.0], -1, 25, 95.0)
-chk("a SELL entered below the EMA20 exits when a candle closes above it",
-    t["exit_reason"] == "EMA20" and abs(t["exit_price"] - 103.0) < 1e-9 and t["ema_entry_side"] == -1,
-    f"{t['exit_reason']} @ {t['exit_price']} · entry side {t['ema_entry_side']}")
-
-t = ema_exit(flat + [105.0, 104.0, 95.0], 1, 25, 105.0)
-chk("a BUY entered above the EMA20 exits when a candle closes below it",
-    t["exit_reason"] == "EMA20" and abs(t["exit_price"] - 95.0) < 1e-9 and t["ema_entry_side"] == 1,
-    f"{t['exit_reason']} @ {t['exit_price']} · entry side {t['ema_entry_side']}")
-
-t = ema_exit(flat + [105.0, 106.0, 104.0, 103.0], 1, 25, 105.0)
-chk("no exit while the price stays on the trade's own side of the EMA20",
-    t["status"] == "OPEN", t.get("exit_reason"))
-
-t = ema_exit(flat + [103.0, 99.0], -1, 25, 103.0)
-chk("a wrong-side SELL is not closed by its own cross down and keeps running",
-    t["status"] == "OPEN", t.get("exit_reason"))
+f = candles([100.0, 101.0, 102.0, 103.0])
+st_stopx = engine.new_state(S)
+st_stopx["trades"].append(engine.build_trade(
+    1, S, 1, "Bullish rejection (candidate)", "Bullish", False, f["open_time"].iloc[0].isoformat(), 100.0,
+    f["open_time"].iloc[0].isoformat(), (f["open_time"].iloc[0] + IV).isoformat(), 100.0, "test", "WINDOW"))
+st_stopx["trades"][0]["window_end"] = None
+engine.process(st_stopx, dict(S, window_lane="STOPPED"), f, pd.DataFrame(), "test", quote,
+               now=pd.Timestamp("2026-11-24T10:00:00Z"))
+_tx = st_stopx["trades"][0]
+chk("Stop closes the open trade at the latest price",
+    _tx["exit_reason"] == "STOPPED" and abs(_tx["exit_price"] - 103.0) < 1e-9,
+    f"{_tx.get('exit_reason')} @ {_tx.get('exit_price')}")
 
 # ---------------------------------------------------------------- fixed-size lots (Delta: 1 lot = 0.001 BTC)
 DELTA_SRC = "Delta Exchange India (BTCUSD perp)"

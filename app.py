@@ -299,11 +299,8 @@ with tab_study:
         directional = events[events["signal_side"] != 0] if not events.empty else events
         now_utc = pd.Timestamp.now(tz="UTC")
         win_open = in_trade_window(now_utc)
-        ema_study = (float(dfi["ema20"].iloc[-1])
-                     if ("ema20" in dfi and pd.notna(dfi["ema20"].iloc[-1])) else None)
         price_now = float(closed["close"].iloc[-1])
-        today_pick, today_why = engine.pick_force_event(events, pd.Timestamp.now(tz=IST).date(),
-                                                        price_now, ema_study)   # today's newest only
+        today_pick, today_why = engine.pick_force_event(events, pd.Timestamp.now(tz=IST).date())  # today's newest only
         if today_pick is None:
             st.info(f"**No signal to trade today:** {today_why}. Only today's levels are traded, so a signal from "
                     f"an earlier day is history — it is never carried into today.")
@@ -317,10 +314,8 @@ with tab_study:
             st.success(
                 f"**Today's signal: {t_side}** — today's newest {today_pick['origin_direction']}-origin level at "
                 f"{today_pick['level_price']:,.2f} (level {int(today_pick['level_id'])}), {t_pattern.lower()} on "
-                f"{t_when}. The direction rule gives {t_side}, because {t_rule}; the EMA20 never picks a "
-                f"side, it only closes the trade (price {price_now:,.2f} {quote_currency} is "
-                f"{'above' if ema_study is None or price_now > ema_study else 'below'} the EMA20 "
-                f"{'(not loaded)' if ema_study is None else format(ema_study, ',.2f')}) · "
+                f"{t_when}. The direction rule gives {t_side}, because {t_rule} · "
+                f"price {price_now:,.2f} {quote_currency} · "
                 f"{'window OPEN' if win_open else 'window closed right now'}")
         st.caption(f"Trade window right now: {'OPEN' if win_open else 'closed'} · signals are shown at any day/time; "
                    "signals inside the window go to the Window lane, all other times to the Test lane (Live P&L tab).")
@@ -407,8 +402,7 @@ with tab_study:
                              horizontal=True)
             v = (v.sort_values(["level_id", "event_time"]) if order.startswith("By level")
                  else v.sort_values("event_time", ascending=False))
-            _pk, _pk_why = engine.pick_force_event(events, pd.Timestamp.now(tz=IST).date(),
-                                                   float(closed["close"].iloc[-1]), ema_study)
+            _pk, _pk_why = engine.pick_force_event(events, pd.Timestamp.now(tz=IST).date())
             if _pk is not None:
                 _pt = _pk["event_time"]
                 v["trader_pick"] = np.where(v["event_time"] == _pt, "⬅ trader uses this (today's signal)",
@@ -558,10 +552,10 @@ with tab_pnl:
             if why:
                 hint = next((h for k, h in {
                     "trading is": "Press ▶ Start to allow new trades, then try again.",
-                    "a SELL is already open": "One position at a time: let the open trade exit on the EMA20, "
-                                             "the opposite signal or Stop before forcing another one.",
-                    "a BUY is already open": "One position at a time: let the open trade exit on the EMA20, "
-                                            "the opposite signal or Stop before forcing another one.",
+                    "a SELL is already open": "One position at a time: let the open trade exit on the opposite "
+                                            "signal, the 23:00 close or Stop before forcing another one.",
+                    "a BUY is already open": "One position at a time: let the open trade exit on the opposite "
+                                           "signal, the 23:00 close or Stop before forcing another one.",
                     "no trade direction": "The newest signal has no usable trade direction, so no side can be "
                                           "picked. Wait for the next signal.",
                     "level-invalidated": "Untick 'Skip events that invalidate their level' in Settings and save.",
@@ -572,13 +566,11 @@ with tab_pnl:
                                    "(Force overrides the trading hours only — your click is that consent — so the "
                                    "direction rule, your settings filters and the one-position-at-a-time rule "
                                    "still block it. It is never counted in the two-per-day window cap.)")
-            ema_ref = (float(dfi["ema20"].iloc[-1])
-                       if ("ema20" in dfi and pd.notna(dfi["ema20"].iloc[-1])) else None)
             item = engine.build_trade(
                 fresh["next_id"], S, side, last["pattern"], last["origin_direction"],
                 bool(last["level_invalidated"]), level_iso, last["level_price"],
                 chart_df["open_time"].iloc[-1].isoformat(), now_t.isoformat(), live_price,
-                data_source, "WINDOW", trigger, ema_entry=ema_ref)
+                data_source, "WINDOW", trigger)
             if session_end is not None:               # closes at the market when the session ends
                 item["window_end"] = pd.Timestamp(session_end).isoformat()
             elif not in_win_now:                      # forced outside hours: there is no 11pm close to wait for
@@ -604,16 +596,11 @@ with tab_pnl:
                    f"{_kind} from {ago} candle(s) ago — "
                    f"level {last['level_price']:,.2f} (origin {last['origin_direction']})"
                    f" = {SIDE_LABEL[side]}."
-                   + (f" EMA20 {ema_ref:,.2f} is {'below' if live_price > ema_ref else 'above'} the entry; "
-                      f"this {SIDE_LABEL[side]} exits only when a candle CLOSES "
-                      f"{'above' if side < 0 else 'below'} the EMA20, so a move "
-                      f"{'lower' if side < 0 else 'higher'} through it is held."
-                      if ema_ref else "")
                    + (f" It closed {flipped} opposite position(s) first." if flipped else "")
                    + (" The session's end closes it at the market." if session_end is not None else
                       "" if in_win_now else
-                      " Forced outside the trading hours; it has no 23:00 close and runs until the EMA20 exit, "
-                      "the opposite signal, Stop, or the time exit."))
+                      " Forced outside the trading hours; it has no 23:00 close and runs until the opposite "
+                      "signal (flip), Stop, or the time exit."))
             return "success", msg
         except Exception as exc:                                        # noqa: BLE001
             return "error", f"Could not place the test trade: {type(exc).__name__}"
@@ -643,8 +630,8 @@ with tab_pnl:
     else:
         st.caption("Off. Start a session and the trader takes today's signals automatically right now — outside "
                    "Tue–Thu 19:00–23:00 IST too. Entries are unlimited, and a trade still open when the session "
-                   "ends is closed at the market. Today's levels, a defined pattern, the direction rule, one position "
-                   "at a time and the EMA20 exit work exactly as usual.")
+                   "ends is closed at the market. Today's levels, a defined pattern, the direction rule and one "
+                   "position at a time work exactly as usual.")
 
     def start_force(minutes, extend=False):
         now_s = pd.Timestamp.now(tz="UTC")
@@ -729,14 +716,9 @@ with tab_pnl:
                      if f_end_now else
                      "off — the trader only takes signals inside Tue–Thu 19:00–23:00 IST (or when you press "
                      "Force trade now)"))
-        if data_ok and live_price and "ema20" in dfi and pd.notna(dfi["ema20"].iloc[-1]):
-            ema_live = float(dfi["ema20"].iloc[-1])
-            rows.append(("EMA20 trend exit", "ℹ️",
-                         f"EMA20 {ema_live:,.2f} · price {live_price:,.2f} is "
-                         f"{'above' if live_price > ema_live else 'below'} it · a SELL exits only when a candle CLOSES "
-                         f"above the EMA20 and a BUY only on a close below it · the crossing that goes with the trade "
-                         f"(a SELL falling through) is held · the protector is active from the entry candle, so a "
-                         f"wrong-side entry is cut on its first close against it · the EMA never blocks an entry"))
+        rows.append(("Exits", "ℹ️",
+                     "a position is held until the opposite signal (flip), the 23:00 IST close, the end of a "
+                     "Force session, or Stop · there is no moving-average exit"))
         rows.append(("Rules build running", "ℹ️", engine.RULES_BUILD +
                      " · a strong close trades its pattern's side, a rejection its level's origin"))
         rows.append(("Rules the TRADER uses", "ℹ️", f"{S['rules_mode']} · cooldown {S['cooldown_bars']} · provider {S['provider']} · "
@@ -755,7 +737,7 @@ with tab_pnl:
                          f"{used_today} of {engine.max_window_trades(S)} automatic window trades used today (IST) · "
                          f"Force/test trades are not counted and have no daily limit · today's levels only: the "
                          f"newest signal from today is traded ({ago_c} candle(s) now) and a signal from an earlier "
-                         f"day never enters; both BUY and SELL are taken, the EMA20 only exits"))
+                         f"day never enters; both BUY and SELL are taken"))
             rows.append(("Latest directional signal", "ℹ️",
                          f"{SIDE_LABEL.get(engine.side_for_event(ls)) or 'none'} · "
                          f"{ls['pattern'].replace(' (candidate)', '')} · "
@@ -777,7 +759,7 @@ with tab_pnl:
                 ("Trade side (direction rule)", engine.side_for_event(ls) != 0,
                  f"{ls['pattern'].replace(' (candidate)', '')} on a {ls['origin_direction']}-origin level -> "
                  f"trade {SIDE_LABEL.get(engine.side_for_event(ls)) or 'none'}"
-                 f" · a strong close trades its pattern's side, a rejection its level's origin; the EMA20 never sets the side"),
+                 f" · a strong close trades its pattern's side, a rejection its level's origin"),
                 ("Level is from today (IST)",
                  engine.ist_date(ls["event_time"]) == pd.Timestamp.now(tz=IST).date(),
                  f"signal day {engine.ist_date(ls['event_time'])} · today {pd.Timestamp.now(tz=IST).date()} · "
@@ -802,9 +784,8 @@ with tab_pnl:
                "checked, and only one position is held at a time. "
                "Force works from TODAY's levels only: it takes today's newest SIGNAL (a strong close or a "
                "rejection), whichever side the rule gives, and enters at the live price, so yesterday's signal is "
-               "never carried into today. A bare level touch is not a signal, so it is never forced. The EMA20 is "
-               "not consulted when entering - it only closes the trade. When nothing from today matches, it places "
-               "nothing and says why.")
+               "never carried into today. A bare level touch is not a signal, so it is never forced. When nothing "
+               "from today matches, it places nothing and says why.")
     mode = st.radio("Show", ["All", "WINDOW"], horizontal=True)
     sm = engine.account_summary(state, mode, price_for_pnl)
     a1, a2, a3 = st.columns(3)

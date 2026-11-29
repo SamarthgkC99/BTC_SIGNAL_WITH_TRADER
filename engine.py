@@ -20,18 +20,10 @@ Rules
   * One position at a time. A new signal in the other direction flips the position at that
     signal's price, win or lose (exit reason REVERSED), and opens the other side.
   * Entry at the signal candle's close (or at the live price for a startup catch-up and
-    the Force button). Fixed notional per trade (lot_usd). There is no stop-loss or
-    take-profit: a trade runs until the EMA20 exit, the opposite signal, the 23:00 IST close,
-    a manual Stop, or the optional max_hold_bars time exit.
-  * EMA20 trend exit (close only). A 20-candle EMA on the trader's own interval. A SELL is held
-    while the price stays below the EMA20 and exits (reason EMA20) the first time a candle
-    CLOSES above it; a BUY is mirrored and exits on a close below it. The crossing that goes
-    with the trade - a SELL falling through the EMA, a BUY rising through it - is the move being
-    followed, so it never closes the trade. The EMA20 is the exit only: it never creates a
-    signal, never decides a side and never blocks an entry, wherever the price sits.
-    A trade entered on the wrong side (a SELL signalled above the EMA, a BUY below it) is managed
-    once a candle has first closed on its own side, so the entry itself cannot trigger the exit.
-    A touch of the EMA is never enough: the candle has to close across it.
+    the Force button). Fixed notional per trade (lot_usd). There is no stop-loss and no
+    take-profit: a trade runs until the opposite signal (a flip, reason REVERSED), the 23:00 IST
+    close (WINDOW_END), the end of a Force trading hours session (FORCE_END), a manual Stop
+    (STOPPED), or the optional max_hold_bars time exit. No moving average is used for exits.
   * Every window trade is closed at 23:00 IST, profit or loss, if still open.
   * The Force button is a manual test entry: your click is the consent for the trading hours
     only, so it may trade outside the window (and such a trade has no 23:00 close). Every other
@@ -41,7 +33,7 @@ Rules
     runs, today's signals are taken automatically, exactly as if the window were open, with no
     limit on how many. When the session ends, any position it opened is closed at the market
     (reason FORCE_END). Only the hours change: today's levels, a defined pattern, the origin side,
-    one position at a time and the EMA20 exit all stay exactly as they are, and the window lane
+    one position at a time and the exit rules all stay exactly as they are, and the window lane
     must be RUNNING. Inside the real Tue-Thu window the normal rules win (cap and 23:00 close).
   * The window lane is RUNNING / PAUSED / STOPPED. PAUSED = no new entries, open trades
     keep running. STOPPED = no new entries and open trades are closed at the latest price.
@@ -145,49 +137,7 @@ def close_lane_trades(state, lane, price, exit_time_iso, reason="STOPPED"):
     return n
 
 
-def _entry_ema_side(t, closed, iv):
-    """Which side of the EMA20 the entry price was on (+1 above, -1 below), and the EMA value.
-
-    Stored on the trade when it is opened. A trade opened by an older build has no anchor yet, so
-    it is taken from the EMA on its own entry candle (or the oldest loaded candle if that candle
-    has already rolled out of the 500-candle sample).
-    """
-    side = int(t.get("ema_entry_side") or 0)
-    if side:
-        return side, t.get("ema_entry")
-    c = closed if "ema20" in closed else signals.add_ema(closed)
-    entry_open = pd.Timestamp(t["entry_time"]) - iv          # the entry candle's open time
-    row = c[c["open_time"] == entry_open]
-    if row.empty:
-        row = c.head(1)
-    if row.empty or pd.isna(row["ema20"].iloc[0]):
-        return 0, None
-    ema = float(row["ema20"].iloc[0])
-    side = ema_side(float(t["entry_price"]), ema) or (1 if int(t["side_num"]) > 0 else -1)
-    t["ema_entry_side"], t["ema_entry"] = side, ema
-    return side, ema
-
-
-def _ema_exit_signal(row, side_num, armed):
-    """(exit_now, armed) for this candle under the EMA20 trend exit.
-
-    A SELL exits when a candle CLOSES above the EMA20, a BUY when it closes below it. The other
-    crossing (a SELL closing below, a BUY closing above) is the trade's own direction, so it is
-    held. Every trade starts armed, so the protector is active from the entry candle whichever
-    side of the EMA20 the entry happened to be on.
-    """
-    ema = getattr(row, "ema20", None)
-    if ema is None or pd.isna(ema):
-        return False, armed
-    close, ema = float(row.close), float(ema)
-    if (close - ema) * int(side_num) > 0:      # closed on the trade's own side (SELL below, BUY above)
-        return False, True
-    return armed, armed                        # closed against the trade: exit once it was armed
-
-
 def _process_exits(state, closed, iv):
-    if "ema20" not in closed:
-        closed = signals.add_ema(closed)
     for t in state["trades"]:
         if t["status"] != "OPEN":
             continue
@@ -202,23 +152,17 @@ def _process_exits(state, closed, iv):
         after = closed[closed["open_time"] > entry_open]
         if h > 0:
             after = after.head(h)
-        _entry_side, _ema = _entry_ema_side(t, closed, iv)   # stores the entry's EMA side for display
-        side_num = int(t["side_num"])
-        # The protector is active from the entry candle: the first close against the trade ends it,
-        # whichever side of the EMA20 the entry was on (a wrong-side entry is cut at once too).
-        armed = True
+        # No moving-average exit: a position is only closed by the flip (in _consider), the
+        # 23:00 IST close (or a Force session's end), Stop, or the optional time exit.
         for k, row in enumerate(after.itertuples(index=False), start=1):
             if wend is not None and row.open_time + iv >= wend:
-                # A Force trading hours trade is closed at the market when its session ends.
+                # The 23:00 IST close, or the market close at the end of a Force session.
                 price = float(row.close)
                 reason = "FORCE_END" if t.get("trigger") == "force-hours" else "WINDOW_END"
             elif h > 0 and k >= h:
                 price, reason = float(row.close), "TIME"
             else:
-                hit, armed = _ema_exit_signal(row, side_num, armed)
-                if not hit:
-                    continue
-                price, reason = float(row.close), "EMA20"     # a candle closed against the trade's side
+                continue
             close_trade(t, price, reason, (row.open_time + iv).isoformat(), k, after.iloc[:k])
             break
 
@@ -356,28 +300,14 @@ def auto_trades_on(state, day):
     return n
 
 
-def ema_side(price, ema):
-    """Which side of the EMA the price is on: +1 above, -1 below, 0 exactly on it."""
-    return 1 if price > ema else (-1 if price < ema else 0)
-
-
-def ema_side_ok(price, ema, side):
-    """True when the trade's side fits where price sits relative to the EMA20 (BUY above, SELL below).
-    None when the EMA or the side is unknown, so a caller can skip the check."""
-    if ema is None or side == 0 or pd.isna(ema):
-        return None
-    return (float(price) > float(ema)) if side > 0 else (float(price) < float(ema))
-
-
-def pick_force_event(events, today_ist, price=None, ema=None):
+def pick_force_event(events, today_ist):
     """The event the Force button follows: today's newest SIGNAL, whichever side the rule gives.
     Returns (event, why_not) - event is None when today has no signal yet.
 
     Only today's rows are used: a signal from yesterday can no longer describe today's market.
     Only a defined pattern is a signal, so a bare level touch can never be forced. A strong close
     trades its pattern's side and a rejection its level's origin, so both a BUY and a SELL are
-    taken: the EMA20 never picks a side, it only closes positions. `price` and `ema` are accepted
-    for older callers and are not used.
+    taken.
     """
     if events is None or len(events) == 0:
         return None, "no levels or signals are loaded yet"
@@ -388,19 +318,6 @@ def pick_force_event(events, today_ist, price=None, ema=None):
         return None, ("no level from today has fired a signal yet - a bare level touch is not a "
                       "signal, so wait for a strong close or a rejection")
     return today.sort_values("event_time", ascending=False).iloc[0], None
-
-
-def ema_at(closed, ts):
-    """The EMA20 value on the candle that opened at `ts` (None when that candle is not loaded)."""
-    if closed is None or len(closed) == 0:
-        return None
-    c = closed if "ema20" in closed else signals.add_ema(closed)
-    if pd.Timestamp(ts) < pd.Timestamp(c["open_time"].iloc[0]):
-        return None
-    row = c[c["open_time"] == pd.Timestamp(ts)]
-    if row.empty or pd.isna(row["ema20"].iloc[0]):
-        return None
-    return float(row["ema20"].iloc[0])
 
 
 def manual_entry_reason(state, s, ev, side, latest_open, iv, quote):
@@ -419,7 +336,7 @@ def manual_entry_reason(state, s, ev, side, latest_open, iv, quote):
                         pd.Timestamp(ev["level_time"]).isoformat(), quote, side, "window", pattern=ev.get("pattern"))
 
 
-RULES_BUILD = "direction rule + EMA from entry v26 2026-11-28"   # shown on the page so you can confirm which build is live
+RULES_BUILD = "flip / stop / hours-end exits v27 2026-11-29"   # shown on the page so you can confirm which build is live
 
 
 def open_in_lane(state, lane):
@@ -436,8 +353,8 @@ def adopt_legacy_lane(state):
     """Move trades saved by an older build (mode TEST, the removed second lane) into the one lane.
 
     Without this they are invisible to the flip rule and to the one-position guard, and the legacy
-    'test lane is stopped' rule would close them at the next cycle instead of the EMA20 managing
-    them. Returns how many were adopted.
+    'test lane is stopped' rule would close them at the next cycle instead of the normal exits
+    managing them. Returns how many were adopted.
     """
     n = 0
     for t in state.get("trades", []):
@@ -469,7 +386,8 @@ def close_counter_origin(state, price, exit_time_iso, closed=None):
 
     A rejection must follow the level's origin (v26), so such a position can only come from an
     older build or a forced entry from before the rule. A strong-close trade follows its
-    pattern's side and may legitimately sit against the origin, so it is left to the EMA20.
+    pattern's side and may legitimately sit against the origin, so it is left to the flip, stop and
+    hours-end exits.
     """
     n = 0
     for t in state["trades"]:
@@ -520,7 +438,7 @@ def _window_end_iso(entry_time_iso):
 
 
 def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso, level_price,
-                event_open_time_iso, entry_time_iso, entry, source, mode, trigger="auto", ema_entry=None):
+                event_open_time_iso, entry_time_iso, entry, source, mode, trigger="auto"):
     entry = float(entry)
     # A source that trades fixed contracts (Delta's BTCUSD perpetual: 1 lot = 0.001 BTC) is sized by
     # a lot count, exactly like the exchange's own quantity box. The stored lot_usd becomes the
@@ -541,10 +459,6 @@ def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso,
         "event_open_time": event_open_time_iso, "entry_time": entry_time_iso,
         "entry_price": entry, "lot_usd": lot_usd, "qty": qty, "lots": lots, "contract_size": contract or None,
         "horizon": int(s["max_hold_bars"]), "fee_pct": float(s["fee_pct"]), "source": source,
-        # Where the EMA sits at entry never blocks a trade. The stored side lets the EMA20 trend
-        # exit arm a wrong-side entry only after its first close on the trade's own side.
-        "ema_entry": None if ema_entry is None else float(ema_entry),
-        "ema_entry_side": 0 if ema_entry is None else ema_side(float(entry), float(ema_entry)),
         "window_end": _window_end_iso(entry_time_iso) if mode == "WINDOW" else None,
     }
 
@@ -552,7 +466,7 @@ def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso,
 def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_override=None, trigger="auto",
               allow_any_window=False, force_end=None):
     # v26 direction rule: a strong close trades the pattern's own side (continuation), a rejection
-    # follows the level's origin. The EMA20 still never picks a side, it only closes the trade.
+    # follows the level's origin.
     side = side_from_pattern(ev.get("pattern"), ev.get("signal_side", 0), ev["origin_direction"])
     close_ts = ev["event_time"] + iv
     in_win = in_trade_window(close_ts)
@@ -601,7 +515,7 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
         state["trades"].append(build_trade(
             state["next_id"], s, side, ev["pattern"], ev["origin_direction"], ev["level_invalidated"],
             level_iso, ev["level_price"], ev["event_time"].isoformat(), entry_iso,
-            entry, source, "WINDOW", trigger, ema_entry=ema_at(closed, ref_open)))
+            entry, source, "WINDOW", trigger))
         state["next_id"] += 1
         if forced:                                    # the session's end closes it, not 23:00 IST
             state["trades"][-1]["window_end"] = pd.Timestamp(force_end).isoformat()
