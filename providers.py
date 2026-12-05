@@ -3,6 +3,7 @@
 Every provider returns the same columns: open_time (UTC), open, high, low, close, volume.
 The last row may be a still-forming candle; callers use signals.closed_only().
 """
+import os
 import time
 
 import pandas as pd
@@ -124,21 +125,42 @@ PROVIDER_CHOICES = ["Auto (fallback chain)", "Binance", "Delta Exchange India (B
 USD_PROVIDERS = {"Delta Exchange India (BTCUSD perp)", "Coinbase (USD)", "Kraken (USD)"}
 
 
-FX_ENDPOINTS = [("https://open.er-api.com/v6/latest/USD", "open.er-api.com"),
-                ("https://api.frankfurter.dev/v1/latest?base=USD&symbols=INR", "frankfurter.dev"),
-                ("https://api.fxratesapi.com/latest?base=USD&currencies=INR", "fxratesapi.com")]
+# USD -> INR. ExchangeRate-API free key (1,500 requests a month, quota resets on the 5th) first;
+# the keyless public mirrors stay behind it so the page still has a rupee figure if the key runs out.
+FX_API_KEY = os.environ.get("EXCHANGERATE_API_KEY", "ee720426bb447af23a155de8")
+FX_KEYED_URL = f"https://v6.exchangerate-api.com/v6/{FX_API_KEY}/pair/USD/INR"
 USD_INR_FALLBACK = 88.0
 
 
-def usd_inr_quote(default: float = USD_INR_FALLBACK):
-    """Capture the public USD -> INR rate: (rupees per USD, source, captured UTC ISO).
+def _fx_keyed_inr() -> float:
+    data = _get(FX_KEYED_URL, {})
+    if data.get("result") != "success":
+        raise ValueError(f"ExchangeRate-API said {data.get('error-type') or data.get('result')}")
+    return float(data["conversion_rate"])
 
-    No API key. Uses `default` (and says so) if every endpoint fails, so the page always has a rate.
+
+def _fx_rates_inr(url: str) -> float:
+    return float(_get(url, {})["rates"]["INR"])
+
+
+FX_ENDPOINTS = [
+    ("ExchangeRate-API", _fx_keyed_inr),
+    ("open.er-api.com", lambda: _fx_rates_inr("https://open.er-api.com/v6/latest/USD")),
+    ("frankfurter.dev", lambda: _fx_rates_inr("https://api.frankfurter.dev/v1/latest?base=USD&symbols=INR")),
+    ("fxratesapi.com", lambda: _fx_rates_inr("https://api.fxratesapi.com/latest?base=USD&currencies=INR")),
+]
+
+
+def usd_inr_quote(default: float = USD_INR_FALLBACK):
+    """Capture the USD -> INR rate: (rupees per USD, source, captured UTC ISO).
+
+    Tries the ExchangeRate-API key first, then the keyless public mirrors. Uses `default` (and says
+    so) if every one fails, so the page always has a rate.
     """
     captured = pd.Timestamp.now(tz="UTC").isoformat()
-    for url, name in FX_ENDPOINTS:
+    for name, fetch in FX_ENDPOINTS:
         try:
-            rate = float(_get(url, {})["rates"]["INR"])
+            rate = float(fetch())
             if rate > 0:
                 return rate, name, captured
         except Exception:                                  # noqa: BLE001 - try the next endpoint

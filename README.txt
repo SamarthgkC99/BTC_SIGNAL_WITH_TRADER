@@ -140,8 +140,10 @@ Event rules (sidebar)
 INR display + automatic USD -> INR capturer
   Equity, balance, unrealized and realized P&L, the equity curve, the open-position P&L and the
   trades table (including its CSV) are shown in rupees.
-  The USD -> INR rate is captured automatically from a public no-key source (open.er-api.com,
-  then frankfurter.dev, then fxratesapi.com; a built-in 88 is used only if all three fail).
+  The USD -> INR rate comes from ExchangeRate-API with our own free key (1,500 requests a month,
+  quota resets on the 5th; one call an hour is about 750 a month). If that key ever fails or runs
+  out, it falls back to public no-key sources (open.er-api.com, then frankfurter.dev, then
+  fxratesapi.com; a built-in 88 is used only if all of them fail).
   The background worker captures it once an hour and stores it with the account data, and the
   page re-captures it if the stored rate is more than an hour old. Settings shows the rate and
   when it was captured, with a 'Refresh rate now' button.
