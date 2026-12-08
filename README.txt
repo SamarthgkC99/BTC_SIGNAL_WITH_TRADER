@@ -157,7 +157,6 @@ Reset the demo account to any balance
   (stored as USD at the rate shown).
 
 Environment variables (set on Render, never in code)
-  APP_PASSWORD               login password for the page
   UPSTASH_REDIS_REST_URL     from the Upstash console (REST API section)
   UPSTASH_REDIS_REST_TOKEN   from the Upstash console
 

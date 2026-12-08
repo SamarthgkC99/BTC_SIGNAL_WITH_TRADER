@@ -1,13 +1,9 @@
-import hashlib
-import hmac
 import os
-import time
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-import streamlit.components.v1 as components
 from streamlit_autorefresh import st_autorefresh
 
 import engine
@@ -28,59 +24,6 @@ st.markdown("""
 </style>""", unsafe_allow_html=True)
 
 STORE = storemod.Store()
-
-
-# ---------------------------------------------------------------- login gate
-COOKIE, REMEMBER_DAYS = "btc_auth", 7
-
-
-def _token(pw, exp):
-    return f"{exp}.{hmac.new(pw.encode(), str(exp).encode(), hashlib.sha256).hexdigest()}"
-
-
-def _token_ok(pw, tok):
-    try:
-        exp, sig = tok.split(".", 1)
-        return int(exp) > time.time() and hmac.compare_digest(sig, _token(pw, exp).split(".", 1)[1])
-    except Exception:                                           # noqa: BLE001
-        return False
-
-
-def _cookie_js(value, max_age):
-    return ("<script>try{window.parent.document.cookie='%s=%s; max-age=%d; path=/; SameSite=Lax; Secure';}"
-            "catch(e){}</script>" % (COOKIE, value, max_age))
-
-
-def gate():
-    pw = os.environ.get("APP_PASSWORD")
-    if not pw:
-        st.warning("No APP_PASSWORD is set: anyone with this page's URL can open it. "
-                   "Set APP_PASSWORD in your host's environment variables.")
-        return
-    if st.session_state.get("authed"):
-        return
-    try:                                                        # a valid "remember me" cookie skips the login
-        if _token_ok(pw, st.context.cookies.get(COOKIE, "")):
-            st.session_state["authed"] = True
-            return
-    except Exception:                                           # noqa: BLE001
-        pass
-    box = st.empty()
-    with box.container():
-        st.title("BTC Momentum-Level Study")
-        entered = st.text_input("Password", type="password")
-        st.caption(f"After you log in, this browser is remembered for {REMEMBER_DAYS} days.")
-    if entered and hmac.compare_digest(entered.encode(), pw.encode()):
-        st.session_state["authed"] = True
-        box.empty()
-        components.html(_cookie_js(_token(pw, int(time.time()) + REMEMBER_DAYS * 86400), REMEMBER_DAYS * 86400), height=0)
-        return
-    if entered:
-        st.error("Wrong password.")
-    st.stop()
-
-
-gate()
 
 
 # ---------------------------------------------------------------- helpers
@@ -202,11 +145,6 @@ def inr_signed(amount, dec=2):
 IVS = ["5m", "15m", "1h"]
 with st.sidebar:
     st.header("Study settings")
-    if os.environ.get("APP_PASSWORD") and st.button("Log out of this browser"):
-        components.html(_cookie_js("", 0), height=0)
-        st.session_state["authed"] = False
-        st.success("Logged out. Reload the page to log in again.")
-        st.stop()
     compact = st.checkbox("Mobile / compact layout", value=False)
     RULES = ["Legacy (first version)", "Improved (fixes)"]
     if "cooldown_bars" not in st.session_state:
@@ -1001,4 +939,3 @@ with tab_set:
                 st.success(f"Account reset to {inr(reset_balance)} (${reset_balance:,.2f}).")
             except Exception as exc:                            # noqa: BLE001
                 st.error(f"Reset failed: {type(exc).__name__}")
-    st.caption("App login password: set APP_PASSWORD as an environment variable on your host (it is intentionally not a page field).")
