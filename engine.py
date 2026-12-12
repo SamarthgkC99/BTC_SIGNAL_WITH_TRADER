@@ -59,6 +59,7 @@ DEFAULT_SETTINGS = dict(
     close_edge_pct=70, min_spacing_atr=1.0, forward_bars=6, cooldown_bars=6, confirm_closes=3,
     rules_mode="Improved (fixes)",
     max_window_trades=4,              # automatic window entries per IST day; Force/test is unlimited
+    min_level_gap_pct=0.5,            # skip an entry that is not at least this far (in %) past its own level
     carry_in_signal=True,             # at the window's first cycle, use that day's newest signal
     force_hours_enabled=True,         # the Force trading hours buttons (Live P&L tab)
     force_session_start=None,         # ISO UTC: when the running Force trading hours session started
@@ -487,6 +488,11 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     entry_iso = (latest_open + iv).isoformat() if entry_override is not None else close_ts.isoformat()
     used_today = auto_trades_on(state, ist_date(entry_iso))
     cap = max_window_trades(s)
+    level_px = float(ev["level_price"])
+    entry_px = float(entry_override) if entry_override is not None else float(ev["event_price"])
+    # How far past its own level the entry is: a buy above the level and a sell below it count as plus.
+    gap_pct = (entry_px - level_px) / level_px * 100.0 * side if level_px else 0.0
+    min_gap = float(s.get("min_level_gap_pct", 0.0) or 0.0)
     if side == 0:
         reason = "this signal has no trade direction (not a strong close or a rejection with a level origin)"
     elif int(ev.get("signal_side", 1) or 0) == 0:
@@ -503,6 +509,9 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     elif used_today >= cap and not forced:
         reason = (f"the day's {cap} automatic window trades are already used "
                   f"(a Force/test trade still works)")
+    elif min_gap > 0.0 and gap_pct < min_gap and not forced:
+        reason = (f"the entry is only {gap_pct:.2f}% past its level, and this rule needs {min_gap:.2f}% "
+                  f"(Settings: minimum distance past the level)")
     else:
         reason = block_reason(state, s, ev["origin_direction"], ev["level_invalidated"], level_iso, quote, side,
                               pattern=ev.get("pattern"))

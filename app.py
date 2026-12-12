@@ -857,6 +857,9 @@ with tab_set:
                                         0, 500, int(S["max_hold_bars"]), 1)
         max_window_trades = st.number_input("Max automatic window trades per IST day (Force/test has no limit)",
                                             1, 50, int(engine.max_window_trades(S)), 1)
+        min_gap = st.number_input("Minimum distance past the level (%) — a closer entry is skipped "
+                                  "(0 = off; the tested value is 0.50)",
+                                  0.0, 5.0, float(S.get("min_level_gap_pct", 0.0) or 0.0), 0.05)
         carry_in = st.checkbox("When the window opens, also use that day's newest signal from earlier",
                                value=bool(S.get("carry_in_signal", True)))
         force_hours_enabled = st.checkbox("Allow the Force trading hours buttons (Live P&L tab) — unlimited "
@@ -884,7 +887,8 @@ with tab_set:
             new.update(lot_usd=lot_usd, size_lots=int(size_lots), initial_balance=initial_balance,
                        usd_inr=float(usd_inr_set),
                        fee_pct=fee_pct, max_hold_bars=int(max_hold_bars),
-                       max_window_trades=int(max_window_trades), carry_in_signal=bool(carry_in),
+                       max_window_trades=int(max_window_trades), min_level_gap_pct=float(min_gap),
+                       carry_in_signal=bool(carry_in),
                        force_hours_enabled=bool(force_hours_enabled),
                        allowed_origins=allowed_origins,
                        skip_invalidated_events=skip_inv, allow_usd_fallback=allow_usd,
