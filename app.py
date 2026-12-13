@@ -532,8 +532,7 @@ with tab_study:
           </script>
         </div>
         """.replace("TVH", str(tv_height))
-    import streamlit.components.v1 as components
-    components.html(tv_html, height=tv_height, scrolling=False)
+    st.iframe(tv_html, height=tv_height)
     study_fragment()
 @st.fragment(run_every=5 if auto_refresh else None)
 def pnl_fragment():
