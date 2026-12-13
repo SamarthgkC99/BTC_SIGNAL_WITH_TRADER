@@ -218,6 +218,22 @@ def outbound_ip():
     return {}, errors
 
 
+def log_ip(store):
+    """Record the app's public IP in `store` under 'ip_log' when it changes. Best-effort."""
+    try:
+        info, _ = outbound_ip()
+        if not info:
+            return
+        log = store.read("ip_log") or []
+        if not log or (log[-1].get("ip") if isinstance(log[-1], dict) else None) != info["ip"]:
+            log.append({"captured_utc": pd.Timestamp.now(tz="UTC").isoformat(),
+                        "ip": info["ip"], "country": info["country"],
+                        "org": info["org"], "source": info["source"]})
+            store.write("ip_log", log)
+    except Exception:                                  # noqa: BLE001
+        pass
+
+
 # Phone notifications. ntfy.sh needs no account, no key and no card: the phone app follows a
 # topic name, and this app posts a short line to the same name.
 NTFY_BASE = "https://ntfy.sh"

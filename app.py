@@ -25,15 +25,17 @@ st.markdown("""
 }
 [data-testid="stHeader"] { background: transparent !important; }
 .block-container {
-  background: rgba(255,255,255,0.05);
-  backdrop-filter: blur(22px) saturate(120%);
-  -webkit-backdrop-filter: blur(22px) saturate(120%);
-  border: 1px solid rgba(255,255,255,0.10);
-  border-radius: 26px;
-  box-shadow: 0 10px 40px rgba(0,0,0,0.55);
-  padding: 1.2rem 1.5rem 3rem;
-  margin-top: 0.6rem;
+  background: linear-gradient(180deg, rgba(255,255,255,0.09) 0%, rgba(255,255,255,0.04) 100%);
+  backdrop-filter: blur(26px) saturate(130%);
+  -webkit-backdrop-filter: blur(26px) saturate(130%);
+  border: 1px solid rgba(255,255,255,0.14);
+  border-top: 1px solid rgba(255,255,255,0.26);
+  border-radius: 28px;
+  box-shadow: 0 24px 70px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.12);
+  padding: 1.3rem 1.6rem 3rem;
+  margin-top: 0.7rem;
   color: #e8e8ea;
+  transition: box-shadow 0.3s ease;
 }
 [data-testid="stSidebar"] {
   background: rgba(255,255,255,0.04);
@@ -183,6 +185,18 @@ def show_df(df, compact_cols=None, compact=False):
 
 
 S = engine.merge_settings(read_key("settings")[0])
+
+# Log this app's public IP when it changes (Render can change it on restart).
+def _log_ip_now():
+    info, _ = outbound_address()
+    if not info:
+        return
+    log = STORE.read("ip_log") or []
+    if not log or (isinstance(log[-1], dict) and log[-1].get("ip") != info["ip"]):
+        log.append({"captured_utc": pd.Timestamp.now(tz="UTC").isoformat(), "ip": info["ip"],
+                    "country": info["country"], "org": info["org"], "source": info["source"]})
+        STORE.write("ip_log", log)
+_log_ip_now()
 
 
 FX_KEY = "usd_inr"                                       # the auto-captured USD -> INR rate
@@ -397,43 +411,36 @@ with tab_study:
                     st.text(item)
 
         st.subheader("Historical price and candidate momentum-origin levels (IST)")
-        x_all = ist_naive(chart_df["open_time"])
-        fig = go.Figure(data=[go.Candlestick(
-            x=x_all, open=chart_df["open"], high=chart_df["high"], low=chart_df["low"],
-            close=chart_df["close"], name=f"BTC/{quote_currency}",
-            increasing_line_color="#26a69a", decreasing_line_color="#ef5350")])
-        x_end = x_all.iloc[-1]
-        for n, lv in enumerate(levels, start=1):
-            x0 = lv["time"].tz_convert(IST).tz_localize(None)
-            inv = bool(lv.get("invalidated"))
-            fig.add_shape(type="line", x0=x0, x1=x_end, y0=lv["price"], y1=lv["price"],
-                          line=dict(dash="dot", width=1, color="rgba(120,120,120,%s)" % (0.35 if inv else 0.8)))
-            if not compact:
-                fig.add_annotation(x=x_end, y=lv["price"], xanchor="left", showarrow=False, font=dict(size=9),
-                                   text=f"L{n} {lv['direction']}" + (" • invalidated" if inv else ""))
-        if not events.empty:
-            style = {1: ("#16a34a", "triangle-up"), -1: ("#dc2626", "triangle-down"), 0: ("#9ca3af", "circle")}
-            for pat, grp in events.groupby("pattern"):
-                col, sym = style[int(grp["signal_side"].iloc[0])]
-                fig.add_trace(go.Scatter(
-                    x=ist_naive(grp["event_time"]), y=grp["event_price"], mode="markers",
-                    marker=dict(size=9, color=col, symbol=sym), name=pat,
-                    hovertemplate="%{x}<br>Price: %{y:.2f}<br>" + pat + "<extra></extra>"))
-        fig.update_layout(
-            template="plotly_dark",
-            height=380 if compact else 650,
-            xaxis_rangeslider_visible=True,
-            xaxis_title="Time (IST)",
-            yaxis_title=f"Price ({quote_currency})",
-            legend_orientation="h",
-            margin=dict(l=10, r=10, t=30, b=10),
-            uirevision="btc-study-chart",
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
-            hovermode="x unified")
-        st.plotly_chart(fig, width="stretch",
-                        config={"scrollZoom": True, "displayModeBar": True,
-                                "displaylogo": False})
+        st.caption("Live chart from TradingView (Delta Exchange India BTC perpetual). Tools are on the chart toolbar.")
+        tv_height = 380 if compact else 650
+        tv_html = f"""
+        <div class="tradingview-widget-container" style="height:{tv_height}px;width:100%;">
+          <div id="tv_chart" style="height:100%;width:100%;"></div>
+          <script type="text/javascript" src="https://s3.tradingview.com/tv.js"></script>
+          <script type="text/javascript">
+            new TradingView.widget({{
+              "autosize": true,
+              "symbol": "DELTAIN:BTCUSD.P",
+              "interval": "5",
+              "timezone": "Asia/Kolkata",
+              "theme": "dark",
+              "style": "1",
+              "locale": "en",
+              "toolbar_bg": "rgba(0,0,0,0)",
+              "enable_publishing": false,
+              "hide_side_toolbar": false,
+              "allow_symbol_change": false,
+              "container_id": "tv_chart",
+              "studies": [],
+              "show_popup_button": true,
+              "popup_width": "1000",
+              "popup_height": "650"
+            }});
+          </script>
+        </div>
+        """
+        import streamlit.components.v1 as components
+        components.html(tv_html, height=tv_height, scrolling=False)
 
         st.subheader("Method definition used in this prototype")
         LEGACY_LINES = """- **Event rules: Legacy (first version).** A level is checked only on candles that touch it. Rejection patterns are checked before breaks. A strong break needs the candle to open on one side of the level and close on the other, with a big body near its edge, and ends the level. Cooldown applies after every event. No de-duplication across levels."""
@@ -1155,6 +1162,16 @@ with tab_set:
                    "and just after the 11:00 pm close. On your own server it is always awake. "
                    "Note: the free ntfy.sh service shares a daily message limit across many apps on the "
                    "same server, so a 429 means wait about a day and try again.")
+
+    with st.expander("📄 IP log (addresses used by this app)"):
+        iplog = STORE.read("ip_log") or []
+        if iplog:
+            ipdf = pd.DataFrame(iplog)
+            st.dataframe(ipdf, width="stretch", hide_index=True)
+            st.download_button("Download IP log CSV", data=ipdf.to_csv(index=False).encode("utf-8"),
+                               file_name="ip_log.csv", mime="text/csv")
+        else:
+            st.caption("No IP changes logged yet.")
 
     with st.expander("Reset demo account"):
         st.caption(f"Restarts at any starting balance you type below — this only applies to this reset "

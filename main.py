@@ -73,6 +73,10 @@ def worker():
         now = pd.Timestamp.now(tz="UTC")
         boundary = now.floor(f"{minutes}min")
         if last_done != boundary and now >= boundary + pd.Timedelta(seconds=4):
+            try:
+                providers.log_ip(STORE)
+            except Exception:                                  # noqa: BLE001
+                pass
             ok = engine.run_cycle(STORE)
             retries = 0 if ok else retries + 1
             if ok or retries >= 6:                                # give up on this candle after ~6 tries
