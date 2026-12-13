@@ -15,112 +15,113 @@ from signals import IST, INTERVAL_MIN, SIDE_LABEL, Params, in_trade_window
 st.set_page_config(page_title="BTC Momentum-Level Study", layout="wide", initial_sidebar_state="auto")
 st.markdown("""
 <style>
-/* ---- frosted glass (iOS-style) look ---- */
 .stApp {
   background:
-    radial-gradient(at 18% 12%, rgba(168,237,234,0.75) 0%, transparent 48%),
-    radial-gradient(at 82% 8%,  rgba(254,214,227,0.75) 0%, transparent 46%),
-    radial-gradient(at 50% 92%, rgba(210,153,194,0.7)  0%, transparent 50%),
-    linear-gradient(135deg, #e0c3fc 0%, #8ec5fc 100%);
+    radial-gradient(at 20% 10%, rgba(255,255,255,0.06) 0%, transparent 45%),
+    radial-gradient(at 80% 90%, rgba(255,255,255,0.04) 0%, transparent 50%),
+    linear-gradient(135deg, #050507 0%, #0e0e12 50%, #16161c 100%);
   background-attachment: fixed;
+  color: #e8e8ea;
 }
 [data-testid="stHeader"] { background: transparent !important; }
 .block-container {
-  background: rgba(255,255,255,0.20);
-  backdrop-filter: blur(20px) saturate(150%);
-  -webkit-backdrop-filter: blur(20px) saturate(150%);
-  border: 1px solid rgba(255,255,255,0.40);
+  background: rgba(255,255,255,0.05);
+  backdrop-filter: blur(22px) saturate(120%);
+  -webkit-backdrop-filter: blur(22px) saturate(120%);
+  border: 1px solid rgba(255,255,255,0.10);
   border-radius: 26px;
-  box-shadow: 0 10px 40px rgba(31,38,135,0.18);
+  box-shadow: 0 10px 40px rgba(0,0,0,0.55);
   padding: 1.2rem 1.5rem 3rem;
   margin-top: 0.6rem;
+  color: #e8e8ea;
 }
 [data-testid="stSidebar"] {
-  background: rgba(255,255,255,0.22);
-  backdrop-filter: blur(22px) saturate(150%);
-  -webkit-backdrop-filter: blur(22px) saturate(150%);
-  border-right: 1px solid rgba(255,255,255,0.35);
+  background: rgba(255,255,255,0.04);
+  backdrop-filter: blur(24px) saturate(120%);
+  -webkit-backdrop-filter: blur(24px) saturate(120%);
+  border-right: 1px solid rgba(255,255,255,0.08);
 }
 [data-testid="stSidebarContent"] { background: transparent !important; }
 [data-testid="stMetric"] {
-  background: rgba(255,255,255,0.28);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(255,255,255,0.45);
+  background: rgba(255,255,255,0.06);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255,255,255,0.12);
   border-radius: 18px;
   padding: 0.85rem 1rem;
-  box-shadow: 0 6px 20px rgba(31,38,135,0.12);
+  box-shadow: 0 6px 22px rgba(0,0,0,0.45);
 }
-[data-testid="stMetricValue"] { color: #1e293b; }
-[data-testid="stMetricLabel"] { color: #334155; }
-h1, h2, h3, .stMarkdown h1, .stMarkdown h2, .stMarkdown h3 { color: #1e293b; }
+[data-testid="stMetricValue"] { color: #f5f5f7; }
+[data-testid="stMetricLabel"] { color: #a1a1a6; }
+h1, h2, h3, .stMarkdown h1, .stMarkdown h2, .stMarkdown h3 { color: #f5f5f7; }
+.stMarkdown, .stCaption, p, label, span { color: #e8e8ea; }
+.stCaption { opacity: 0.75; color: #a1a1a6; }
 .stButton > button {
-  background: rgba(255,255,255,0.35);
+  background: rgba(255,255,255,0.06);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  border: 1px solid rgba(255,255,255,0.55);
+  border: 1px solid rgba(255,255,255,0.16);
   border-radius: 13px;
-  color: #1e293b;
+  color: #f5f5f7;
   font-weight: 600;
   transition: transform 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 .stButton > button:hover {
-  background: rgba(255,255,255,0.55);
+  background: rgba(255,255,255,0.12);
   transform: translateY(-1px);
-  box-shadow: 0 6px 16px rgba(0,0,0,0.12);
+  box-shadow: 0 6px 16px rgba(0,0,0,0.4);
 }
 .stButton > button[kind="primary"] {
-  background: linear-gradient(135deg, rgba(99,102,241,0.88), rgba(168,85,247,0.88));
+  background: rgba(255,255,255,0.14);
   color: #ffffff;
-  border: none;
-  box-shadow: 0 6px 18px rgba(99,102,241,0.35);
+  border: 1px solid rgba(255,255,255,0.28);
+  box-shadow: 0 6px 18px rgba(0,0,0,0.5);
 }
-.stButton > button[kind="primary"]:hover { background: linear-gradient(135deg, rgba(99,102,241,1), rgba(168,85,247,1)); }
+.stButton > button[kind="primary"]:hover { background: rgba(255,255,255,0.22); }
 [data-baseweb="tab-list"] {
-  background: rgba(255,255,255,0.22);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255,255,255,0.35);
+  background: rgba(255,255,255,0.05);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255,255,255,0.10);
   border-radius: 14px;
   padding: 4px;
   gap: 4px;
 }
-[data-baseweb="tab"] { border-radius: 10px; color: #334155; font-weight: 500; }
-[aria-selected="true"] { background: rgba(255,255,255,0.55) !important; color: #1e293b !important; }
+[data-baseweb="tab"] { border-radius: 10px; color: #a1a1a6; font-weight: 500; }
+[aria-selected="true"] { background: rgba(255,255,255,0.12) !important; color: #f5f5f7 !important; }
 [data-testid="stDataFrame"] {
-  background: rgba(255,255,255,0.20);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255,255,255,0.35);
+  background: rgba(255,255,255,0.04);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255,255,255,0.10);
   border-radius: 16px;
   overflow: hidden;
 }
 [data-testid="stExpander"] {
-  background: rgba(255,255,255,0.18);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255,255,255,0.32);
+  background: rgba(255,255,255,0.04);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255,255,255,0.10);
   border-radius: 16px;
 }
 .stTextInput input, .stNumberInput input, .stSelectbox [data-baseweb="select"] > div,
 .stTextArea textarea {
-  background: rgba(255,255,255,0.35) !important;
-  border: 1px solid rgba(255,255,255,0.55) !important;
+  background: rgba(255,255,255,0.06) !important;
+  border: 1px solid rgba(255,255,255,0.16) !important;
   border-radius: 11px !important;
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
-  color: #1e293b;
+  color: #f5f5f7;
 }
 .stAlert, [data-testid="stNotification"] {
-  background: rgba(255,255,255,0.25);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255,255,255,0.40);
+  background: rgba(255,255,255,0.05);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255,255,255,0.12);
   border-radius: 16px;
+  color: #e8e8ea;
 }
-.stMarkdown, .stCaption { color: #1e293b; }
-.stCaption { opacity: 0.85; }
-/* mobile */
+.stSelectbox [data-baseweb="select"] span { color: #f5f5f7; }
 @media (max-width: 640px) {
   .block-container {padding: 0.8rem 0.6rem 3rem 0.6rem; border-radius: 18px;}
   h1 {font-size: 1.45rem !important;}
@@ -399,7 +400,8 @@ with tab_study:
         x_all = ist_naive(chart_df["open_time"])
         fig = go.Figure(data=[go.Candlestick(
             x=x_all, open=chart_df["open"], high=chart_df["high"], low=chart_df["low"],
-            close=chart_df["close"], name=f"BTC/{quote_currency}")])
+            close=chart_df["close"], name=f"BTC/{quote_currency}",
+            increasing_line_color="#26a69a", decreasing_line_color="#ef5350")])
         x_end = x_all.iloc[-1]
         for n, lv in enumerate(levels, start=1):
             x0 = lv["time"].tz_convert(IST).tz_localize(None)
@@ -417,10 +419,21 @@ with tab_study:
                     x=ist_naive(grp["event_time"]), y=grp["event_price"], mode="markers",
                     marker=dict(size=9, color=col, symbol=sym), name=pat,
                     hovertemplate="%{x}<br>Price: %{y:.2f}<br>" + pat + "<extra></extra>"))
-        fig.update_layout(height=380 if compact else 650, xaxis_rangeslider_visible=False,
-                          xaxis_title="Time (IST)", yaxis_title=f"Price ({quote_currency})",
-                          legend_orientation="h", margin=dict(l=10, r=10, t=30, b=10))
-        st.plotly_chart(fig, width="stretch")
+        fig.update_layout(
+            template="plotly_dark",
+            height=380 if compact else 650,
+            xaxis_rangeslider_visible=True,
+            xaxis_title="Time (IST)",
+            yaxis_title=f"Price ({quote_currency})",
+            legend_orientation="h",
+            margin=dict(l=10, r=10, t=30, b=10),
+            uirevision="btc-study-chart",
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            hovermode="x unified")
+        st.plotly_chart(fig, width="stretch",
+                        config={"scrollZoom": True, "displayModeBar": True,
+                                "displaylogo": False})
 
         st.subheader("Method definition used in this prototype")
         LEGACY_LINES = """- **Event rules: Legacy (first version).** A level is checked only on candles that touch it. Rejection patterns are checked before breaks. A strong break needs the candle to open on one side of the level and close on the other, with a big body near its edge, and ends the level. Cooldown applies after every event. No de-duplication across levels."""
@@ -864,8 +877,10 @@ with tab_pnl:
         xs = [ist_naive(curve["time"]).iloc[0] - pd.Timedelta(minutes=5)] + list(ist_naive(curve["time"]))
         ys = [sm["initial"] * INR] + [b * INR for b in curve["balance"]]
         cfig.add_trace(go.Scatter(x=xs, y=ys, mode="lines+markers", line_shape="hv", name="Balance (INR)"))
-    cfig.update_layout(height=260 if compact else 340, yaxis_title="Balance (INR)", xaxis_title="Time (IST)",
-                       margin=dict(l=10, r=10, t=20, b=10))
+    cfig.update_layout(template="plotly_dark", height=260 if compact else 340, yaxis_title="Balance (INR)",
+                       xaxis_title="Time (IST)", margin=dict(l=10, r=10, t=20, b=10),
+                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                       uirevision="btc-equity-curve")
     st.plotly_chart(cfig, width="stretch")
     td = engine.trades_df(state, mode)
     st.subheader("Open positions")
