@@ -485,9 +485,11 @@ with tab_pnl:
         if last is None:
             return "warning", f"Nothing placed — {why_pick}."
         side = engine.side_for_event(last)
+        fresh_before = STORE.read("state") or engine.new_state(S)
+        prior = {t.get("uid") or t["id"]: t.get("status") for t in (fresh_before.get("trades") or [])}
         level_iso = last["level_time"].isoformat()
         try:
-            fresh = STORE.read("state") or engine.new_state(S)          # uncached: latest account state
+            fresh = fresh_before
             engine.adopt_legacy_lane(fresh)                             # old TEST-lane trades flip like any other
             # Your click is the consent for the trading hours only. The direction rule, your
             # settings filters and the one-position-at-a-time rule still apply.
@@ -536,12 +538,17 @@ with tab_pnl:
             STORE.write("state", fresh)
             read_key.clear()
             state = fresh
+            try:
+                engine.notify_changes(S, prior, fresh)    # phone message with entry, stop and target
+            except Exception as exc:                      # noqa: BLE001
+                print(f"[notify] {type(exc).__name__}: {exc}", flush=True)
             ago = int((closed["open_time"].iloc[-1] - last["event_time"]) / pd.Timedelta(minutes=INTERVAL_MIN[interval]))
             _kind = last["pattern"].replace(" (candidate)", "") + " signal"
             msg = (f"Placed {item['mode']} {SIDE_LABEL[side]} at {live_price:,.2f} following today's "
                    f"{_kind} from {ago} candle(s) ago — "
                    f"level {last['level_price']:,.2f} (origin {last['origin_direction']})"
-                   f" = {SIDE_LABEL[side]}."
+                   f" = {SIDE_LABEL[side]}. "
+                   f"Stop ${float(stop_px):,.2f} · target ${float(target_px):,.2f} ({float(S.get('tp_rr', 1.0) or 1.0):g}:1)."
                    + (f" It closed {flipped} opposite position(s) first." if flipped else "")
                    + (" The session's end closes it at the market." if session_end is not None else
                       "" if in_win_now else
