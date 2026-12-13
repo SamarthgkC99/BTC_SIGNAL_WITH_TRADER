@@ -999,24 +999,41 @@ with tab_set:
             save_topic = st.form_submit_button("Save topic and send a test")
         if save_topic:
             clean = str(topic_new or "").strip()
-            try:
-                if clean:
+            prior_topic = str((engine.merge_settings(STORE.read("settings")) or {}).get("notify_topic") or "").strip()
+            test_sent = False
+            test_error = None
+            if clean and clean != prior_topic:
+                try:
                     providers.notify_send(clean, "Test from your trader",
                                           "If you see this, phone messages work. You get one when a trade "
                                           "opens and one when it closes.", priority=3,
                                           tags=["white_check_mark"])
-                current = engine.merge_settings(STORE.read("settings"))
-                current["notify_topic"] = clean
-                STORE.write("settings", current)
-                read_key.clear()
-                st.success("Saved." + (" A test message was sent — check your phone." if clean
-                                       else " Phone messages are now off."))
-            except Exception as exc:                                # noqa: BLE001
-                st.error(f"Could not send the test: {type(exc).__name__}: {exc}. "
-                         f"Check that the phone app follows the same topic name.")
+                    test_sent = True
+                except Exception as exc:                            # noqa: BLE001
+                    test_error = f"{type(exc).__name__}: {exc}"
+            current = engine.merge_settings(STORE.read("settings"))
+            current["notify_topic"] = clean
+            STORE.write("settings", current)
+            read_key.clear()
+            if test_error:
+                low = test_error.lower()
+                if "429" in test_error or "quota" in low or "limit reached" in low:
+                    st.warning("Saved. The free ntfy.sh service is out of today's message "
+                               "quota for this server (it is shared by many apps). Your topic is "
+                               "saved. Try the test again tomorrow, or use your own ntfy server. "
+                               "Detail: " + test_error)
+                else:
+                    st.error("Saved the topic, but the test message did not go out: " + test_error +
+                             ". Check that the phone app follows the same topic name.")
+            else:
+                st.success("Saved." + (" A test message was sent — check your phone." if (clean and test_sent)
+                                       else (" Phone messages are now off." if not clean
+                                             else " Topic unchanged; no new test sent.")))
         st.caption("The message only arrives while the trader is awake. On the free Render plan it sleeps "
                    "outside the trade window, so messages come during the Tuesday-Thursday evening window "
-                   "and just after the 11:00 pm close. On your own server it is always awake.")
+                   "and just after the 11:00 pm close. On your own server it is always awake. "
+                   "Note: the free ntfy.sh service shares a daily message limit across many apps on the "
+                   "same server, so a 429 means wait about a day and try again.")
 
     with st.expander("Reset demo account"):
         st.caption(f"Restarts at any starting balance you type below — this only applies to this reset "
