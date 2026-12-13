@@ -9,8 +9,9 @@ Rules
     pattern decides WHEN the trade happens and never the side, and a bare level touch is not a
     signal at all. So a bearish-origin level can never produce a BUY. Nothing lifts this: no
     setting and not the Force button.
-  * Today's levels only. The trader enters only on a level from the current IST day, so a
-    restart, a catch-up or a carry-in cannot carry yesterday's signal into today (once per
+  * Today's levels only. The trader enters only on a level that was MADE on the current IST day
+    (the level's own candle), so a level from an earlier day never trades however fresh its signal
+    looks, and a restart, a catch-up or a carry-in cannot carry yesterday's level into today (once per
     signal event, so a restart cannot trade the same one twice). The same direction can be
     traded again on a new signal; while that position is still open the single position is
     simply kept.
@@ -20,10 +21,13 @@ Rules
   * One position at a time. A new signal in the other direction flips the position at that
     signal's price, win or lose (exit reason REVERSED), and opens the other side.
   * Entry at the signal candle's close (or at the live price for a startup catch-up and
-    the Force button). Fixed notional per trade (lot_usd). There is no stop-loss and no
-    take-profit: a trade runs until the opposite signal (a flip, reason REVERSED), the 23:00 IST
-    close (WINDOW_END), the end of a Force trading hours session (FORCE_END), a manual Stop
-    (STOPPED), or the optional max_hold_bars time exit. No moving average is used for exits.
+    the Force button). Fixed notional per trade (lot_usd). The stop-loss is the previous structure:
+    the nearest confirmed swing high above a SELL (or swing low under a BUY) formed before the entry
+    candle. The target sits the same distance from the entry, so the trade risks 1 to make 1
+    (Settings: target multiple, default 1.0). A trade ends at that stop (STOP), that target
+    (TARGET), the opposite signal (REVERSED), the 23:00 IST close (WINDOW_END), the end of a Force
+    trading hours session (FORCE_END), a manual Stop (STOPPED), or the optional max_hold_bars time
+    exit. No moving average is used for exits.
   * Every window trade is closed at 23:00 IST, profit or loss, if still open.
   * The Force button is a manual test entry: your click is the consent for the trading hours
     only, so it may trade outside the window (and such a trade has no 23:00 close). Every other
@@ -60,7 +64,10 @@ DEFAULT_SETTINGS = dict(
     rules_mode="Improved (fixes)",
     max_window_trades=4,              # automatic window entries per IST day; Force/test is unlimited
     min_level_gap_pct=0.5,            # skip an entry that is not at least this far (in %) past its own level
+    tp_rr=1.0,                        # target distance = this multiple of the stop distance (1 = 1:1)
+    swing_lookback=10,                # candles each side that confirm a swing high/low (the structure)
     carry_in_signal=True,             # at the window's first cycle, use that day's newest signal
+    entry_at_level=False,             # OFF: enter at the signal candle (the strong close / rejection). True = enter at the level candle itself
     force_hours_enabled=True,         # the Force trading hours buttons (Live P&L tab)
     force_session_start=None,         # ISO UTC: when the running Force trading hours session started
         force_session_end=None,                 # ISO UTC: when it ends, its open trades are closed at the market
@@ -105,6 +112,8 @@ def close_trade(t, price, reason, exit_time_iso, bars_held=None, seen=None):
     gross, fee, net = _pnl(t, price)
     t.update(status="CLOSED", exit_reason=reason, exit_price=float(price), exit_time=exit_time_iso,
              bars_held=bars_held, gross_pnl_usd=gross, fee_usd=fee, pnl_usd=net)
+    if t.get("risk_usd"):
+        t["r_multiple"] = round(net / float(t["risk_usd"]), 3)   # +1 = the target, -1 = the stop
     if seen is not None and len(seen):
         t["future_high_excursion_pct"] = (float(seen["high"].max()) / t["entry_price"] - 1) * 100
         t["future_low_excursion_pct"] = (float(seen["low"].min()) / t["entry_price"] - 1) * 100
@@ -157,7 +166,18 @@ def _process_exits(state, closed, iv):
         # No moving-average exit: a position is only closed by the flip (in _consider), the
         # 23:00 IST close (or a Force session's end), Stop, or the optional time exit.
         for k, row in enumerate(after.itertuples(index=False), start=1):
-            if wend is not None and row.open_time + iv >= wend:
+            side = int(t.get("side_num") or 0)
+            stop, target = t.get("stop_price"), t.get("target_price")
+            hit = None
+            if stop is not None:                       # the stop is checked first: the safe assumption
+                if (side > 0 and row.low <= stop) or (side < 0 and row.high >= stop):
+                    hit = (float(stop), "STOP")
+            if hit is None and target is not None:
+                if (side > 0 and row.high >= target) or (side < 0 and row.low <= target):
+                    hit = (float(target), "TARGET")
+            if hit is not None:
+                price, reason = hit
+            elif wend is not None and row.open_time + iv >= wend:
                 # The 23:00 IST close, or the market close at the end of a Force session.
                 price = float(row.close)
                 reason = "FORCE_END" if t.get("trigger") == "force-hours" else "WINDOW_END"
@@ -274,6 +294,18 @@ def signal_age(ev, latest_open, iv):
 MAX_WINDOW_TRADES_PER_DAY = 2        # fallback only: the live limit is the `max_window_trades` setting
 
 
+def level_made_today(ev, ref_ts):
+    """True when the level's own candle falls on the same IST day as `ref_ts`.
+
+    The trader only trades a level MADE today. A level from an earlier day is skipped even when a
+    fresh pattern fires on it today, because that level no longer describes today's market.
+    """
+    try:
+        return ist_date(ev["level_time"]) == ist_date(ref_ts)
+    except Exception:                                  # noqa: BLE001 - a missing level time is not today
+        return False
+
+
 def max_window_trades(s):
     """The day's automatic window-entry limit from the settings (Force/test is never capped)."""
     try:
@@ -303,20 +335,28 @@ def auto_trades_on(state, day):
 
 
 def pick_force_event(events, today_ist):
-    """The event the Force button follows: today's newest SIGNAL, whichever side the rule gives.
-    Returns (event, why_not) - event is None when today has no signal yet.
+    """The event the Force button follows: the newest SIGNAL, in world (event) time, among the
+    levels made today. Returns (event, why_not) - event is None when no today level has signalled.
 
-    Only today's rows are used: a signal from yesterday can no longer describe today's market.
-    Only a defined pattern is a signal, so a bare level touch can never be forced. A strong close
-    trades its pattern's side and a rejection its level's origin, so both a BUY and a SELL are
-    taken.
+    Two filters are required, in this order, before the newest one is picked:
+      1. the LEVEL must be made today (IST) - the same rule every other entry uses, so a signal
+         that fires today off yesterday's line can never be forced;
+      2. only a defined pattern is a signal, so a bare level touch is dropped.
+    The remaining rows are then sorted by the SIGNAL time, not the level time: the newest real
+    signal wins, whichever level it belongs to. A strong close trades its pattern's side and a
+    rejection its level's origin, so both a BUY and a SELL are taken.
     """
     if events is None or len(events) == 0:
         return None, "no levels or signals are loaded yet"
-    when = pd.to_datetime(events["event_time"], utc=True).dt.tz_convert(signals.IST).dt.date
-    today = events[when == today_ist]
+    today = events.copy()
+    made = pd.to_datetime(today["level_time"], utc=True).dt.tz_convert(signals.IST).dt.date
+    today = today[made == today_ist]
     today = today[pd.to_numeric(today["signal_side"], errors="coerce").fillna(0) != 0]
     if today.empty:
+        # Say which of the two filters emptied the list, so the message is actionable.
+        had_levels_today = bool((made == today_ist).any())
+        if not had_levels_today:
+            return None, ("no level was made today yet - a level from an earlier day is never traded")
         return None, ("no level from today has fired a signal yet - a bare level touch is not a "
                       "signal, so wait for a strong close or a rejection")
     return today.sort_values("event_time", ascending=False).iloc[0], None
@@ -334,11 +374,14 @@ def manual_entry_reason(state, s, ev, side, latest_open, iv, quote):
         return f"trading is {s['window_lane'].lower()}"
     if side == 0:
         return "this signal has no trade direction, so no side can be traded"
+    if not level_made_today(ev, latest_open):
+        return (f"the level was made on {ist_date(ev['level_time']):%a %d %b}, and the trader only trades a "
+                f"level made today (IST)")
     return block_reason(state, s, ev["origin_direction"], bool(ev["level_invalidated"]),
                         pd.Timestamp(ev["level_time"]).isoformat(), quote, side, "window", pattern=ev.get("pattern"))
 
 
-RULES_BUILD = "flip / stop / hours-end exits v27 2026-11-29"   # shown on the page so you can confirm which build is live
+RULES_BUILD = "signal-candle entry + structure stop + 1:1 target v31 2026-12-13"   # shown on the page so you can confirm which build is live
 
 
 def open_in_lane(state, lane):
@@ -439,8 +482,68 @@ def _window_end_iso(entry_time_iso):
     return (t.normalize() + pd.Timedelta(hours=23)).tz_convert("UTC").isoformat()
 
 
+def swing_points(closed, lookback=10):
+    """Indices of the confirmed swing highs and lows in `closed`.
+
+    A swing high is a candle whose high is the highest of `lookback` candles on each side of it; a
+    swing low is its mirror. The candles on the right side are what make it confirmed, so the last
+    `lookback` candles can never produce one.
+    """
+    w = max(1, int(lookback or 1))
+    if closed is None or len(closed) < 2 * w + 1:
+        return [], []
+    hi = closed["high"].to_numpy(float)
+    lo = closed["low"].to_numpy(float)
+    highs, lows = [], []
+    for i in range(w, len(closed) - w):
+        if hi[i] >= hi[i - w:i + w + 1].max() - 1e-9:
+            highs.append(i)
+        if lo[i] <= lo[i - w:i + w + 1].min() + 1e-9:
+            lows.append(i)
+    return highs, lows
+
+
+def stop_and_target(closed, entry_price, entry_open_time, side, s):
+    """The previous-structure stop and its target, or (None, None) when no structure is found.
+
+    A BUY stops under the last confirmed swing low below the entry, a SELL over the last confirmed
+    swing high above it. When price sits at the extreme of the range (no swing on that side yet),
+    the extreme of the last `swing_lookback` candles is used instead. The target is `tp_rr` times
+    the stop distance from the entry, so the default 1.0 risks 1 to make 1.
+    """
+    if closed is None or not len(closed) or not side:
+        return None, None
+    try:
+        tp_rr = float(s.get("tp_rr", 1.0) or 1.0)
+        look = max(2, int(s.get("swing_lookback", 10) or 10))
+        entry = float(entry_price)
+        mask = (closed["open_time"] <= pd.Timestamp(entry_open_time)).to_numpy()
+        entry_idx = int(mask.sum()) - 1
+        if entry_idx < 0:
+            return None, None
+        upto = closed.iloc[:entry_idx + 1].reset_index(drop=True)
+        hi, lo = upto["high"].to_numpy(float), upto["low"].to_numpy(float)
+        highs, lows = swing_points(upto, look)
+        if side > 0:                                   # BUY: stop under the last swing low
+            below = [i for i in lows if lo[i] < entry]
+            stop = float(lo[max(below)]) if below else float(lo[max(0, entry_idx - look + 1):entry_idx + 1].min())
+            if stop >= entry:
+                return None, None
+        else:                                          # SELL: stop over the last swing high
+            above = [i for i in highs if hi[i] > entry]
+            stop = float(hi[max(above)]) if above else float(hi[max(0, entry_idx - look + 1):entry_idx + 1].max())
+            if stop <= entry:
+                return None, None
+        risk = abs(entry - stop)
+        target = entry + risk * tp_rr if side > 0 else entry - risk * tp_rr
+        return stop, float(target)
+    except Exception:                                  # noqa: BLE001 - a bad frame must not stop trading
+        return None, None
+
+
 def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso, level_price,
-                event_open_time_iso, entry_time_iso, entry, source, mode, trigger="auto"):
+                event_open_time_iso, entry_time_iso, entry, source, mode, trigger="auto",
+                stop_price=None, target_price=None):
     entry = float(entry)
     # A source that trades fixed contracts (Delta's BTCUSD perpetual: 1 lot = 0.001 BTC) is sized by
     # a lot count, exactly like the exchange's own quantity box. The stored lot_usd becomes the
@@ -453,7 +556,7 @@ def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso,
         lot_usd = qty * entry
     else:
         qty, lot_usd = float(s["lot_usd"]) / entry, float(s["lot_usd"])
-    return {
+    trade = {
         "id": trade_id, "uid": uuid.uuid4().hex[:10], "status": "OPEN", "mode": mode, "trigger": trigger,
         "side": SIDE_LABEL[side], "side_num": side, "pattern": pattern,
         "origin_direction": origin, "level_invalidated": bool(invalidated),
@@ -463,6 +566,11 @@ def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso,
         "horizon": int(s["max_hold_bars"]), "fee_pct": float(s["fee_pct"]), "source": source,
         "window_end": _window_end_iso(entry_time_iso) if mode == "WINDOW" else None,
     }
+    if stop_price is not None and target_price is not None:   # previous structure + 1:1 target
+        trade.update(stop_price=float(stop_price), target_price=float(target_price),
+                     risk_usd=round(qty * abs(entry - float(stop_price)), 6),
+                     tp_rr=float(s.get("tp_rr", 1.0) or 1.0))
+    return trade
 
 
 def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_override=None, trigger="auto",
@@ -499,9 +607,12 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     elif int(ev.get("signal_side", 1) or 0) == 0:
         reason = ("a bare level touch is not a signal: only a strong close through the level or a "
                   "rejection off it opens a trade")
-    elif ist_date(ev["event_time"]) != ist_date(latest_open):
-        reason = (f"the level is not from today: it fired on {ist_date(ev['event_time']):%a %d %b} and the trader "
-                  f"only trades today's levels, so yesterday's signal is never carried into today")
+    elif s.get("entry_at_level", False):
+        reason = ("the trader now enters at the level candle (Settings: entry timing), so a later signal "
+                  "does not open a second trade")
+    elif not level_made_today(ev, latest_open):
+        reason = (f"the level was made on {ist_date(ev['level_time']):%a %d %b}, and the trader only trades a "
+                  f"level made today (IST)")
     elif not in_win and not allow_any_window and not forced:
         reason = ("outside the Tue-Thu 19:00-23:00 IST trading window (start Force trading hours to "
                   "trade right now)")
@@ -521,11 +632,12 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     else:
         entry = float(entry_override) if entry_override is not None else float(ev["event_price"])
         ref_open = latest_open if entry_override is not None else ev["event_time"]
+        stop_px, target_px = stop_and_target(closed, entry, ref_open, side, s)
         flipped = close_opposite(state, None, side, entry, entry_iso, closed, ref_open)
         state["trades"].append(build_trade(
             state["next_id"], s, side, ev["pattern"], ev["origin_direction"], ev["level_invalidated"],
             level_iso, ev["level_price"], ev["event_time"].isoformat(), entry_iso,
-            entry, source, "WINDOW", trigger))
+            entry, source, "WINDOW", trigger, stop_price=stop_px, target_price=target_px))
         state["next_id"] += 1
         if forced:                                    # the session's end closes it, not 23:00 IST
             state["trades"][-1]["window_end"] = pd.Timestamp(force_end).isoformat()
@@ -541,6 +653,64 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     state["signals"].append(sig)
 
 
+def _level_entries(state, s, levels, closed, latest_open, last_seen, iv, source, quote, force_end=None):
+    """Enter at the candle that makes a new level: the level price, on the level's origin side.
+
+    This is the 'entry at the level candle' mode (Settings: entry timing). Nobody waits for a
+    rejection or a strong close: the moment a level is confirmed on a closed candle, the trade
+    opens at that level's price, at that candle's close. The stop is still the previous structure
+    and the target is still `tp_rr` times the stop distance.
+
+    The rest of the rules stay exactly as they were: only a level made today (IST), only inside
+    Tue-Thu 19:00-23:00 IST (or a running Force trading hours session), the day's cap, one position
+    at a time, and the flip on an opposite entry. The 0.50% gap filter does not apply here: the
+    entry is at the level, so its distance past the level is always 0.00%.
+    """
+    if not s.get("entry_at_level", False) or not levels or closed is None or len(closed) < 3:
+        return
+    if s["window_lane"] != "RUNNING" or open_trades(state):
+        return
+    cap = max_window_trades(s)
+    for lv in sorted(levels, key=lambda x: x["time"]):
+        t = pd.Timestamp(lv["time"])
+        if t.tzinfo is None:
+            t = t.tz_localize("UTC")
+        if t <= last_seen or t > latest_open:               # only a level made by this very cycle
+            continue
+        entry_time = t + iv                                # the level's candle is confirmed at its close
+        in_win = in_trade_window(entry_time)
+        forced = (not in_win) and force_end is not None
+        if not in_win and not forced:
+            continue
+        if ist_date(t) != ist_date(latest_open):            # yesterday's level is never traded today
+            continue
+        side = side_from_origin(lv.get("direction"))
+        if not side:
+            continue
+        if auto_trades_on(state, ist_date(entry_time)) >= cap and not forced:
+            continue
+        price = float(lv["price"])
+        stop_px, target_px = stop_and_target(closed, price, t, side, s)
+        flipped = close_opposite(state, None, side, price, entry_time.isoformat(), closed, latest_open)
+        state["trades"].append(build_trade(
+            state["next_id"], s, side, "Level candle (no signal)", lv.get("direction"), False,
+            t.isoformat(), price, t.isoformat(), entry_time.isoformat(), price, source, "WINDOW",
+            "force-hours" if forced else "auto", stop_price=stop_px, target_price=target_px))
+        state["next_id"] += 1
+        state["signal_state"] = {"last_traded_event": t.isoformat(),
+                                 "last_entry_time": entry_time.isoformat(),
+                                 "last_level_time": t.isoformat()}
+        state["signals"].append({
+            "event_time": t.isoformat(), "pattern": "Level candle (no signal)",
+            "side": SIDE_LABEL.get(side, "none"), "price": price,
+            "origin_direction": lv.get("direction"), "level_invalidated": False,
+            "in_trade_window": bool(in_win), "source": source,
+            "trigger": "force-hours" if forced else "auto",
+            "action": "TRADED (level candle)" + (f" (flipped {flipped} opposite position)" if flipped else ""),
+        })
+        break                                              # one position at a time
+
+
 def _catch_up(state, s, closed, events, iv, source, quote, now=None):
     """Start now = trade now: on startup, or after pressing Start, take the newest signal whose
     own candle is from today and closed inside the trading window, unless it was already
@@ -550,6 +720,10 @@ def _catch_up(state, s, closed, events, iv, source, quote, now=None):
         return
     directional = events[events["signal_side"] != 0]
     if directional.empty or open_trades(state):
+        return
+    keep = [level_made_today(ev, closed["open_time"].iloc[-1]) for _, ev in directional.iterrows()]
+    directional = directional[pd.Series(keep, index=directional.index).fillna(False).astype(bool)]
+    if directional.empty:
         return
     ev = directional.iloc[-1]
     latest_open = closed["open_time"].iloc[-1]
@@ -587,6 +761,10 @@ def _carry_in(state, s, closed, events, iv, source, quote, now):
     directional = events[events["signal_side"] != 0]
     if directional.empty:
         return
+    keep = [level_made_today(ev, now) for _, ev in directional.iterrows()]
+    directional = directional[pd.Series(keep, index=directional.index).fillna(False).astype(bool)]
+    if directional.empty:
+        return
     ev = directional.iloc[-1]
     if ist_date(ev["event_time"] + iv) != today:
         return
@@ -596,7 +774,7 @@ def _carry_in(state, s, closed, events, iv, source, quote, now):
               entry_override=float(closed["close"].iloc[-1]), trigger="carry-in", allow_any_window=True)
 
 
-def process(state, s, closed, events, source, quote, now=None):
+def process(state, s, closed, events, source, quote, now=None, levels=None):
     """Pure state transition: apply new closed candles/events to the paper account."""
     now = now if now is not None else pd.Timestamp.now(tz="UTC")
     iv = pd.Timedelta(minutes=INTERVAL_MIN[s["interval"]])
@@ -625,6 +803,9 @@ def process(state, s, closed, events, source, quote, now=None):
         _catch_up(state, s, closed, events, iv, source, quote, now)
         if in_trade_window(now):
             _carry_in(state, s, closed, events, iv, source, quote, now)
+        # Entry at the level candle: start with the next new level, never with an old one.
+        _level_entries(state, s, levels, closed, latest_open, latest_open, iv, source, quote,
+                       force_end=force_session_end(s, latest_open))
         state["signals"] = state["signals"][-100:]
         return state
     last_seen = pd.Timestamp(state["last_candle_time"])
@@ -633,6 +814,8 @@ def process(state, s, closed, events, source, quote, now=None):
         for _, ev in new.sort_values("event_time").iterrows():
             _consider(state, s, ev, latest_open, iv, source, quote, closed,
                       force_end=force_session_end(s, ev["event_time"] + iv))
+    _level_entries(state, s, levels, closed, latest_open, last_seen, iv, source, quote,
+                   force_end=force_session_end(s, latest_open))
     if prev_lane != "RUNNING" and s["window_lane"] == "RUNNING":    # Start pressed mid-window
         _catch_up(state, s, closed, events, iv, source, quote, now)
     if in_trade_window(now):                                         # the window's first cycle
@@ -671,6 +854,8 @@ def _friendly_reason(reason):
     """Plain words for an exit reason, for the phone message."""
     return {
         "REVERSED": "the opposite signal came",
+        "STOP": "the stop loss was hit",
+        "TARGET": "the target was hit",
         "WINDOW_END": "the 11:00 pm IST close",
         "STOPPED": "you stopped the trader",
         "MANUAL": "you closed it",
@@ -704,10 +889,13 @@ def notify_changes(s, prior, state):
                 entry = float(t.get("entry_price") or 0)
                 level = float(t.get("level_price") or 0)
                 rupees = rate * entry * float(t.get("qty") or 0) if rate else 0.0
+                stop_px, target_px = t.get("stop_price"), t.get("target_price")
                 body = (f"Entry ${entry:,.2f} · level ${level:,.2f}\n"
                         f"{lots} lot (0.001 BTC each)" + (f" · about ₹{rupees:,.0f}" if rupees else "") + "\n"
-                        f"Place this in Delta: {side}, {lots} lot.\n"
-                        "It closes at 11:00 pm IST, or when the opposite signal comes.")
+                        + (f"Stop ${float(stop_px):,.2f} · target ${float(target_px):,.2f}"
+                           f" ({float(t.get('tp_rr') or 1):g}:1)\n" if stop_px and target_px else "")
+                        + f"Place this in Delta: {side}, {lots} lot.\n"
+                        "It closes at 11:00 pm IST, at the stop, at the target, or on the opposite signal.")
                 providers.notify_send(topic, f"{side} now: {lots} lot at ${entry:,.0f}", body,
                                       priority=5, tags=["rotating_light"])
             elif t.get("status") == "CLOSED" and was == "OPEN":
@@ -740,8 +928,8 @@ def run_cycle(store):
         df, source, quote, _ = providers.fetch_candles(s["interval"], int(s["bars"]), s["allow_usd_fallback"],
                                                       s["provider"], s["provider_fallback"])
         closed, _ = signals.closed_only(df, s["interval"])
-        _, _, events = signals.run_study(closed, signals.params_from(s), s["interval"])
-        state = process(state, s, closed, events, source, quote)
+        _, levels, events = signals.run_study(closed, signals.params_from(s), s["interval"])
+        state = process(state, s, closed, events, source, quote, levels=levels)
     except Exception as exc:                              # noqa: BLE001
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         state["last_run_utc"] = pd.Timestamp.now(tz="UTC").isoformat()

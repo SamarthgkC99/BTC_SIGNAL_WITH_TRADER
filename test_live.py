@@ -1,0 +1,401 @@
+"""Live end-to-end test: real candles -> real study -> the exact functions the page and the worker call."""
+import sys
+sys.path.insert(0, "/workspace/chats/33d961658b15664da7d0d163/scratch-repo")
+import pandas as pd
+import providers, signals, engine
+
+ROWS = []
+
+
+def chk(name, ok, extra=""):
+    ROWS.append(bool(ok))
+    print(("PASS " if ok else "FAIL ") + name + (f"  [{extra}]" if extra != "" else ""))
+
+
+S = engine.merge_settings({})
+S["min_level_gap_pct"] = 0.0        # most checks below are about direction/exits, not the gap filter;
+                                    # the 0.50% filter has its own check further down
+S["entry_at_level"] = False         # these checks cover the signal rules; the level-candle entry
+                                    # has its own block at the end of the file
+S["window_lane"] = "RUNNING"
+IV = pd.Timedelta(minutes=signals.INTERVAL_MIN[S["interval"]])
+LABEL = {1: "BUY", -1: "SELL", 0: "none"}
+
+# ---------------------------------------------------------------- live data + study
+raw, source, quote, _ = providers.fetch_candles(S["interval"], 500, allow_usd=True)
+closed, _forming = signals.closed_only(raw, S["interval"])
+dfi, _levels, events = signals.run_study(closed, signals.params_from(S), S["interval"])
+latest_open = closed["open_time"].iloc[-1]
+d = events[events["signal_side"] != 0]
+chk("study is sorted oldest -> newest", events["event_time"].is_monotonic_increasing,
+    f"{len(events)} events from {source}")
+chk("there is at least one defined signal", not d.empty)
+chk("the signal-age setting is gone", "max_signal_age_bars" not in S)
+newest = d.sort_values("event_time").iloc[-1]
+chk("newest signal is the last row by candle close", newest["event_time"] == d["event_time"].max())
+chk("every defined signal has a Bullish/Bearish origin",
+    all(engine.side_from_origin(o) in (-1, 1) for o in d["origin_direction"]))
+chk("every defined signal has a usable trade direction under the v26 rule",
+    all(engine.side_for_event(r) in (-1, 1) for _, r in d.iterrows()))
+print(f"     live: newest defined signal = {LABEL[engine.side_for_event(newest)]} "
+      f"({newest['pattern'].replace(' (candidate)', '')}) "
+      f"from level {newest['level_price']:,.1f} origin {newest['origin_direction']} "
+      f"at {newest['event_time'].tz_convert('Asia/Kolkata'):%a %d %b %H:%M IST} · "
+      f"{engine.signal_age(newest, latest_open, IV)} candle(s) old")
+
+in_win = signals.in_trade_window(newest["event_time"] + IV)
+why = engine.manual_entry_reason(engine.new_state(S), S, newest,
+                                 engine.side_for_event(newest), latest_open, IV, quote)
+level_today = engine.ist_date(newest["level_time"]) == engine.ist_date(latest_open)
+chk("Force ignores the trading hours (your click is that consent), but still needs a level made today",
+    (why is None) == level_today,
+    f"{why or 'allowed'} · signal candle {'inside' if in_win else 'outside'} the window · "
+    f"level {'today' if level_today else 'from an earlier day'}")
+st_live = engine.new_state(S)
+engine._consider(st_live, S, newest, latest_open, IV, source, quote)
+chk("the worker takes the live signal only if its level is from today and its candle closed in the window",
+    len(st_live["trades"]) == (1 if (in_win and level_today) else 0),
+    st_live["signals"][-1]["action"] if st_live["signals"] else "no signal seen")
+
+# ---------------------------------------------------------------- fixed sample, inside the window
+BASE = pd.Timestamp("2026-11-24T15:15:00Z")          # Tue 20:45 IST
+
+
+def mk(origin, pattern, side, minutes_ago=1, price=59000.0, base=BASE):
+    return {"event_time": base - minutes_ago * IV,
+            "pattern": pattern, "signal_side": side, "origin_direction": origin,
+            "event_price": price, "level_invalidated": False,
+            "level_time": base - (minutes_ago + 30) * IV, "level_price": 59139.8, "level_id": 12}
+
+
+# v26 direction rule: a strong close trades its PATTERN's side (continuation); a rejection
+# follows the level's origin. The plan is exactly the 13 live trades that lost: 11 of them were
+# BUYs of a strong close below a Bullish-origin level, and those are SELLs under this rule.
+bear = mk("Bearish", "Strong close above level (candidate)", 1)
+chk("a strong close above a bearish-origin level is a BUY (the pattern's side)",
+    engine.side_for_event(bear) == 1, engine.side_for_event(bear))
+chk("Force allows a fresh signal on the rule's side",
+    engine.manual_entry_reason(engine.new_state(S), S, bear, 1, BASE, IV, quote) is None)
+
+st_b = engine.new_state(S)
+engine._consider(st_b, S, bear, BASE, IV, "test", quote)
+chk("worker buys a strong close above the level", [t["side"] for t in st_b["trades"]] == ["BUY"],
+    [t["side"] for t in st_b["trades"]])
+
+st_u = engine.new_state(S)
+engine._consider(st_u, S, mk("Bullish", "Strong close below level (candidate)", -1), BASE, IV, "test", quote)
+chk("worker sells a strong close below the level", [t["side"] for t in st_u["trades"]] == ["SELL"],
+    [t["side"] for t in st_u["trades"]])
+
+rej = mk("Bearish", "Bearish rejection (candidate)", -1)
+chk("a rejection still follows the level's origin (Bearish -> SELL)",
+    engine.side_for_event(rej) == -1, engine.side_for_event(rej))
+chk("a rejection forced on the other side is refused",
+    engine.manual_entry_reason(engine.new_state(S), S, rej, 1, BASE, IV, quote) is not None)
+chk("a bare touch has no trade direction", engine.side_for_event(mk("Bullish", "Touch / no defined pattern", 0)) == 0)
+
+# the 0.50% gap filter (the tested value) is the default and skips a closer entry
+chk("the gap filter defaults to 0.50%", engine.merge_settings({})["min_level_gap_pct"] == 0.5,
+    engine.merge_settings({})["min_level_gap_pct"])
+S_gap = dict(S, min_level_gap_pct=0.5)
+st_gap = engine.new_state(S_gap)
+engine._consider(st_gap, S_gap, bear, BASE, IV, "test", quote)
+chk("a 0.24% entry is refused by the 0.50% gap filter",
+    not st_gap["trades"] and "past its level" in st_gap["signals"][-1]["action"],
+    st_gap["signals"][-1]["action"])
+
+# ---------------------------------------------------------------- no signal-freshness rule
+LATE = pd.Timestamp("2026-11-24T17:20:00Z")          # Tue 22:50 IST, near the end of the window
+old = mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=45, base=LATE)
+chk("the sample signal really is 45 candles old and still in-window",
+    engine.signal_age(old, LATE, IV) == 45 and signals.in_trade_window(old["event_time"] + IV))
+chk("Force ignores the signal's age entirely",
+    engine.manual_entry_reason(engine.new_state(S), S, old, engine.side_for_event(old), LATE, IV, quote) is None)
+st_o = engine.new_state(S)
+engine._consider(st_o, S, old, LATE, IV, "test", quote)
+chk("worker trades a 45-candle-old in-window signal", [t["side"] for t in st_o["trades"]] == ["BUY"],
+    st_o["signals"][-1]["action"])
+
+# ---------------------------------------------------------------- no repeat-direction rule
+st_rep = engine.new_state(S)
+engine._consider(st_rep, S, mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=6),
+                 BASE, IV, "test", quote)
+st_rep["trades"][0].update(status="CLOSED", exit_reason="REVERSED", exit_time=BASE.isoformat(), exit_price=58800.0)
+engine._consider(st_rep, S, mk("Bearish", "Bearish rejection (candidate)", 1, minutes_ago=1),
+                 BASE, IV, "test", quote)
+chk("the same direction may be traded again after the last trade closed",
+    len(st_rep["trades"]) == 2 and st_rep["trades"][-1]["status"] == "OPEN",
+    st_rep["signals"][-1]["action"])
+
+st_one = engine.new_state(S)
+engine._consider(st_one, S, mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=8),
+                 BASE, IV, "test", quote)
+engine._consider(st_one, S, mk("Bearish", "Bearish rejection (candidate)", 1, minutes_ago=4),
+                 BASE, IV, "test", quote)
+chk("a same-direction signal keeps the single open position (no stacking)",
+    len([t for t in st_one["trades"] if t["status"] == "OPEN"]) == 1, st_one["signals"][-1]["action"])
+chk("Force keeps one position too",
+    engine.manual_entry_reason(st_one, S, mk("Bearish", "Bearish rejection (candidate)", 1, minutes_ago=2),
+                               -1, BASE, IV, quote) is not None)
+
+# ---------------------------------------------------------------- flip on the opposite signal
+st_f = engine.new_state(S)
+engine._consider(st_f, S, mk("Bullish", "Strong close below level (candidate)", -1, minutes_ago=30),
+                 BASE, IV, "test", quote)
+engine._consider(st_f, S, bear, BASE, IV, "test", quote)
+open_now = [t for t in st_f["trades"] if t["status"] == "OPEN"]
+chk("open SELL is flipped to BUY by the newer strong close above",
+    len(open_now) == 1 and open_now[0]["side"] == "BUY",
+    f"trades={[(t['id'], t['side'], t['status']) for t in st_f['trades']]}")
+
+# a position left over from the older build's removed TEST lane must flip like any other
+st_legacy = engine.new_state(S)
+engine._consider(st_legacy, S, mk("Bullish", "Strong close below level (candidate)", -1, minutes_ago=10),
+                 BASE, IV, "test", quote)
+st_legacy["trades"][0]["mode"] = "TEST"              # exactly what the previous build saved
+chk("a TEST-lane carry-over does not block the opposite side",
+    engine.manual_entry_reason(st_legacy, S, bear, 1, BASE, IV, quote) is None,
+    engine.manual_entry_reason(st_legacy, S, bear, 1, BASE, IV, quote) or "allowed")
+engine._consider(st_legacy, S, bear, BASE, IV, "test", quote)
+open_now = [t for t in st_legacy["trades"] if t["status"] == "OPEN"]
+chk("the opposite signal flips an older TEST-lane position instead of leaving two open",
+    len(open_now) == 1 and open_now[0]["side"] == "BUY" and st_legacy["trades"][0]["exit_reason"] == "REVERSED",
+    f"trades={[(t['id'], t['side'], t['status'], t.get('exit_reason')) for t in st_legacy['trades']]}")
+
+st_stop = engine.new_state(S)
+engine._consider(st_stop, S, mk("Bullish", "Strong close below level (candidate)", -1, minutes_ago=10),
+                 BASE, IV, "test", quote)
+st_stop["trades"][0]["mode"] = "TEST"
+engine.process(st_stop, S, closed, events, source, quote)
+_t0 = st_stop["trades"][0]
+chk("an older TEST-lane trade is adopted by worker cycle, not killed by the removed test lane",
+    _t0["mode"] == "WINDOW" and _t0.get("exit_reason") != "STOPPED",   # live candles can still reach the 23:00 close
+    f"{_t0['mode']} / {_t0['status']} / {_t0.get('exit_reason')}")
+
+# ---------------------------------------------------------------- the daily window cap comes from settings
+chk("the cap setting exists and defaults to four", engine.max_window_trades(S) == 4, engine.max_window_trades(S))
+S_cap = dict(S, max_window_trades=2)
+st_cap = engine.new_state(S_cap)
+engine._consider(st_cap, S_cap, mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=10),
+                 BASE, IV, "test", quote)
+engine._consider(st_cap, S_cap, mk("Bullish", "Strong close below level (candidate)", -1, minutes_ago=6),
+                 BASE, IV, "test", quote)
+chk("two automatic window trades in one IST day are allowed when the cap is 2", len(st_cap["trades"]) == 2,
+    len(st_cap["trades"]))
+third = mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=2)
+engine._consider(st_cap, S_cap, third, BASE, IV, "test", quote)
+chk("a third automatic window trade on the same IST day is refused by a cap of 2",
+    len(st_cap["trades"]) == 2 and "window trades" in st_cap["signals"][-1]["action"],
+    st_cap["signals"][-1]["action"])
+chk("Force is not stopped by the cap",
+    engine.manual_entry_reason(st_cap, S_cap, third, engine.side_for_event(third), BASE, IV, quote) is None)
+
+st_force = engine.new_state(S_cap)
+st_force["trades"] = [dict(t) for t in st_cap["trades"]]
+st_force["next_id"] = 9
+st_force["trades"].append(engine.build_trade(
+    9, S_cap, -1, third["pattern"], "Bearish", False, pd.Timestamp(third["level_time"]).isoformat(),
+    third["level_price"], BASE.isoformat(), BASE.isoformat(), 59000.0, "test", "WINDOW", "manual"))
+chk("a forced trade does not use up the cap",
+    engine.auto_trades_on(st_force, engine.ist_date(BASE)) == 2,
+    engine.auto_trades_on(st_force, engine.ist_date(BASE)))
+
+next_base = BASE + pd.Timedelta(days=1)              # Wed 20:45 IST
+st_next = engine.new_state(S_cap)
+st_next["trades"] = [dict(t) for t in st_cap["trades"]]
+st_next["next_id"] = 9
+engine._consider(st_next, S_cap, mk("Bearish", "Strong close above level (candidate)", 1, base=next_base),
+                 next_base, IV, "test", quote)
+chk("the cap resets on the next IST day", len(st_next["trades"]) == 3, len(st_next["trades"]))
+
+st_four = engine.new_state(S)
+for n, side in enumerate((1, -1, 1, -1)):
+    pattern = ("Strong close above level (candidate)" if side > 0
+               else "Strong close below level (candidate)")
+    engine._consider(st_four, S, mk("Bullish", pattern, side, minutes_ago=20 - 4 * n), BASE, IV, "test", quote)
+chk("the default cap allows four automatic window trades a day", len(st_four["trades"]) == 4, len(st_four["trades"]))
+engine._consider(st_four, S, mk("Bullish", "Strong close above level (candidate)", 1, minutes_ago=1),
+                 BASE, IV, "test", quote)
+chk("the fifth is refused with the default cap",
+    len(st_four["trades"]) == 4 and "4 automatic window trades" in st_four["signals"][-1]["action"],
+    st_four["signals"][-1]["action"])
+
+# ---------------------------------------------------------------- carry-in at the window's first cycle
+NOW_T = pd.Timestamp("2026-11-24T14:00:00Z")         # Tue 19:30 IST, window just opened
+
+
+def ctx(now=NOW_T, price=59000.0):
+    idx = pd.date_range(now.floor("5min") - pd.Timedelta(minutes=25), periods=6, freq="5min", tz="UTC")
+    return pd.DataFrame({"open_time": idx, "open": price, "high": price, "low": price, "close": price})
+
+
+def ev_at(ts_iso, origin="Bullish", side=1):
+    return {"event_time": pd.Timestamp(ts_iso), "pattern": "Strong close above level (candidate)",
+            "signal_side": side, "origin_direction": origin, "event_price": 59000.0,
+            "level_invalidated": False, "level_time": pd.Timestamp(ts_iso) - pd.Timedelta(hours=3),
+            "level_price": 58950.0, "level_id": 3}
+
+
+CLOSE_C = ctx()
+SAME_DAY = pd.DataFrame([ev_at("2026-11-24T05:30:00Z")])      # Tue 11:00 IST, long before 19:00
+st_c = engine.new_state(S)
+engine._carry_in(st_c, S, CLOSE_C, SAME_DAY, IV, "test", quote, NOW_T)
+chk("the window's first cycle trades that day's earlier signal",
+    len(st_c["trades"]) == 1 and "carried in" in st_c["signals"][-1]["action"],
+    st_c["signals"][-1]["action"] if st_c["signals"] else "no signal seen")
+chk("a carried-in trade is entered at the current price and still closes at 23:00 IST",
+    bool(st_c["trades"]) and st_c["trades"][0]["entry_price"] == 59000.0
+    and pd.Timestamp(st_c["trades"][0]["window_end"]) == pd.Timestamp("2026-11-24T17:30:00Z"),
+    st_c["trades"][0].get("window_end") if st_c["trades"] else "no trade")
+engine._carry_in(st_c, S, CLOSE_C, SAME_DAY, IV, "test", quote, NOW_T)
+chk("the carry-in never doubles up on the same day", len(st_c["trades"]) == 1, len(st_c["trades"]))
+
+st_old = engine.new_state(S)
+engine._carry_in(st_old, S, CLOSE_C, pd.DataFrame([ev_at("2026-11-23T05:30:00Z")]), IV, "test", quote, NOW_T)
+chk("a signal from a previous day is not carried in", not st_old["trades"], len(st_old["trades"]))
+
+S_nocarry = dict(S, carry_in_signal=False)
+st_off = engine.new_state(S_nocarry)
+engine._carry_in(st_off, S_nocarry, CLOSE_C, SAME_DAY, IV, "test", quote, NOW_T)
+chk("unticking the carry-in leaves the window with pattern signals only", not st_off["trades"], len(st_off["trades"]))
+
+st_nw = engine.new_state(S)
+engine._carry_in(st_nw, S, CLOSE_C, SAME_DAY, IV, "test", quote, pd.Timestamp("2026-11-24T09:00:00Z"))
+chk("the carry-in only works while the window is open", not st_nw["trades"], len(st_nw["trades"]))
+
+# ---------------------------------------------------------------- Force guards that still hold
+chk("Force refuses without an origin",
+    engine.manual_entry_reason(engine.new_state(S), S, mk("Unknown", "Touch / no defined pattern", 1), 0,
+                               BASE, IV, quote) is not None)
+S_stop = dict(S, window_lane="STOPPED")
+chk("Force refuses when trading is stopped",
+    engine.manual_entry_reason(engine.new_state(S_stop), S_stop, bear, -1, BASE, IV, quote) is not None)
+S_filter = dict(S, allowed_origins="Bullish")
+chk("Force still obeys the origin filter",
+    engine.manual_entry_reason(engine.new_state(S_filter), S_filter, bear, -1, BASE, IV, quote) is not None)
+
+# ---------------------------------------------------------------- exits: flip, stop, window end
+def candles(closes, start=pd.Timestamp("2026-11-24T09:00:00Z")):
+    idx = pd.date_range(start, periods=len(closes), freq="5min", tz="UTC")
+    return pd.DataFrame({"open_time": idx, "open": closes, "high": closes, "low": closes, "close": closes})
+
+
+def trade_exit(closes, side=1, entry_idx=0, entry_price=100.0, window_end=None, trigger="auto"):
+    """Build a trade entered at candle `entry_idx` and run the real exit pass over it."""
+    f = candles(closes)
+    t = engine.build_trade(1, S, side, "Bullish rejection (candidate)" if side > 0 else "Bearish rejection (candidate)",
+                           "Bullish" if side > 0 else "Bearish", False, f["open_time"].iloc[0].isoformat(), 100.0,
+                           f["open_time"].iloc[entry_idx].isoformat(),
+                           (f["open_time"].iloc[entry_idx] + IV).isoformat(), entry_price, "test", "WINDOW",
+                           trigger)
+    t["window_end"] = window_end
+    st = engine.new_state(S)
+    st["trades"].append(t)
+    engine._process_exits(st, f, IV)
+    return t
+
+
+t = trade_exit([100.0, 101.0, 99.0, 102.0, 95.0])
+chk("a trade with no exit signal keeps running (no moving-average exit)", t["status"] == "OPEN",
+    t.get("exit_reason") or "open")
+
+closes = [100.0] * 49 + [123.0]
+wend = (pd.Timestamp("2026-11-24T09:00:00Z") + 50 * IV).isoformat()
+t = trade_exit(closes, window_end=wend)
+chk("a position is closed at the 23:00 IST window end",
+    t["exit_reason"] == "WINDOW_END" and abs(t["exit_price"] - 123.0) < 1e-9,
+    f"{t.get('exit_reason')} @ {t.get('exit_price')}")
+
+f = candles([100.0, 101.0, 102.0, 103.0])
+st_stopx = engine.new_state(S)
+st_stopx["trades"].append(engine.build_trade(
+    1, S, 1, "Bullish rejection (candidate)", "Bullish", False, f["open_time"].iloc[0].isoformat(), 100.0,
+    f["open_time"].iloc[0].isoformat(), (f["open_time"].iloc[0] + IV).isoformat(), 100.0, "test", "WINDOW"))
+st_stopx["trades"][0]["window_end"] = None
+engine.process(st_stopx, dict(S, window_lane="STOPPED"), f, pd.DataFrame(), "test", quote,
+               now=pd.Timestamp("2026-11-24T10:00:00Z"))
+_tx = st_stopx["trades"][0]
+chk("Stop closes the open trade at the latest price",
+    _tx["exit_reason"] == "STOPPED" and abs(_tx["exit_price"] - 103.0) < 1e-9,
+    f"{_tx.get('exit_reason')} @ {_tx.get('exit_price')}")
+
+# ---------------------------------------------------------------- fixed-size lots (Delta: 1 lot = 0.001 BTC)
+DELTA_SRC = "Delta Exchange India (BTCUSD perp)"
+
+
+def _trade(sid, settings, src, price=59000.0):
+    return engine.build_trade(sid, settings, 1, "Touch / no defined pattern", "Bullish", False,
+                              "2026-11-24T14:35:00+00:00", price, "2026-11-24T15:05:00+00:00",
+                              "2026-11-24T15:10:00+00:00", price, src, "WINDOW")
+
+
+bt = _trade(1, S, DELTA_SRC)
+chk("Delta data trades the lot quantity, not the USD notional (default 1 lot)",
+    bt["lots"] == 1 and abs(bt["qty"] - 0.001) < 1e-15,
+    f"lots={bt['lots']} qty={bt['qty']} notional=${bt['lot_usd']:,.2f}")
+chk("the simulated fee follows the lot notional (0.001 BTC x price)",
+    abs(bt["lot_usd"] - 0.001 * 59000) < 1e-9 and abs(bt["contract_size"] - 0.001) < 1e-15,
+    f"${bt['lot_usd']:,.2f}")
+bt2 = _trade(2, dict(S, size_lots=10), DELTA_SRC)
+chk("10 lots is 0.01 BTC on Delta",
+    bt2["lots"] == 10 and abs(bt2["qty"] - 0.01) < 1e-15 and abs(bt2["lot_usd"] - 590.0) < 1e-9,
+    f"lots={bt2['lots']} qty={bt2['qty']} notional=${bt2['lot_usd']:,.2f}")
+bt3 = _trade(3, dict(S, lot_usd=500.0), DELTA_SRC)
+chk("the USD figure is ignored on Delta data",
+    bt3["lots"] == 1 and abs(bt3["lot_usd"] - 59.0) < 1e-9,
+    f"lots={bt3['lots']} notional=${bt3['lot_usd']:,.2f}")
+bt4 = _trade(4, S, "Binance Spot (data-api.binance.vision)")
+chk("other providers keep the USD-notional sizing",
+    bt4["lots"] is None and abs(bt4["qty"] - 20.0 / 59000.0) < 1e-15,
+    f"qty={bt4['qty']:.8f} lots={bt4['lots']}")
+
+# ---------------------------------------------------------------- INR display + auto capturer
+_rate = providers.usd_inr_rate()
+chk("a USD->INR rate is available for the rupee display", _rate > 20, f"₹{_rate:,.2f} per $1")
+q_rate, q_source, q_when = providers.usd_inr_quote()
+chk("the auto capturer returns (rate, source, captured-at) in one call",
+    q_rate > 20 and isinstance(q_source, str) and bool(q_source)
+    and abs((pd.Timestamp.now(tz="UTC") - pd.Timestamp(q_when)).total_seconds()) < 300,
+    f"₹{q_rate:,.2f} from {q_source} at {q_when}")
+chk("the INR rate defaults to the auto-captured rate (0 = auto, a saved value pins it)",
+    float(engine.merge_settings({}).get("usd_inr", -1)) == 0.0, engine.merge_settings({}).get("usd_inr"))
+chk("a reset can start from any balance, independent of the saved settings",
+    abs(engine.new_state({**engine.merge_settings({}), "initial_balance": 123456.78})["initial_balance"]
+        - 123456.78) < 1e-9,
+    f"{engine.new_state({**engine.merge_settings({}), 'initial_balance': 123456.78})['initial_balance']:,.2f}")
+
+# ---------------------------------------------------------------- entry at the level candle
+SL = dict(S, entry_at_level=True)
+lv_closes = [101.0, 100.5, 100.0, 99.5, 99.0, 98.5]          # Tue 19:30-20:00 IST
+lv_start = pd.Timestamp("2026-11-24T14:00:00Z")
+lvf = candles(lv_closes, start=lv_start)
+lv_level = {"time": lv_start + 2 * IV, "price": 100.5, "direction": "Bearish"}    # 19:40 IST
+st_lv = engine.new_state(SL)
+engine._level_entries(st_lv, SL, [lv_level], lvf, lvf["open_time"].iloc[-1], lv_start, IV, "test", quote)
+lvt = st_lv["trades"][0] if st_lv["trades"] else {}
+chk("a new level opens a trade at once, at the level price, on the level's side",
+    len(st_lv["trades"]) == 1 and lvt.get("side") == "SELL" and abs(lvt.get("entry_price", 0) - 100.5) < 1e-9,
+    f"{lvt.get('side')} @ {lvt.get('entry_price')} · level {lv_level['price']} {lv_level['direction']}")
+chk("the level entry is timed at the level candle's close",
+    lvt.get("entry_time") == (lv_start + 3 * IV).isoformat(), lvt.get("entry_time"))
+chk("the level entry carries the structure stop and the 1:1 target",
+    lvt.get("stop_price") is not None and lvt.get("target_price") is not None,
+    f"stop {lvt.get('stop_price')} target {lvt.get('target_price')}")
+chk("no signal, no pattern on a level entry",
+    lvt.get("pattern") == "Level candle (no signal)", lvt.get("pattern"))
+st_old = engine.new_state(SL)
+engine._level_entries(st_old, SL, [lv_level], lvf, lvf["open_time"].iloc[-1], lv_start + 3 * IV, IV, "test", quote)
+chk("a level older than the last cycle is not traded again", not st_old["trades"], len(st_old["trades"]))
+st_far = engine.new_state(SL)
+late_level = {"time": pd.Timestamp("2026-11-24T18:00:00Z"), "price": 100.5, "direction": "Bullish"}
+engine._level_entries(st_far, SL, [late_level], lvf, lvf["open_time"].iloc[-1], lv_start, IV, "test", quote)
+chk("a level made outside Tue-Thu 19:00-23:00 IST is not traded", not st_far["trades"], len(st_far["trades"]))
+st_nosig = engine.new_state(SL)
+engine._consider(st_nosig, SL, newest, latest_open, IV, source, quote)
+chk("in level mode a later signal opens no second trade",
+    not st_nosig["trades"] and st_nosig["signals"][-1]["action"].startswith("SKIPPED"),
+    st_nosig["signals"][-1]["action"] if st_nosig["signals"] else "no signal seen")
+
+print(f"\nBUILD: {engine.RULES_BUILD}")
+print("ALL PASS" if all(ROWS) else f"SOME FAILED ({ROWS.count(False)}/{len(ROWS)})")
+sys.exit(0 if all(ROWS) else 1)

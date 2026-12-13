@@ -510,11 +510,13 @@ with tab_pnl:
                                    "(Force overrides the trading hours only — your click is that consent — so the "
                                    "direction rule, your settings filters and the one-position-at-a-time rule "
                                    "still block it. It is never counted in the two-per-day window cap.)")
+            stop_px, target_px = engine.stop_and_target(
+                chart_df, live_price, chart_df["open_time"].iloc[-1], side, S)
             item = engine.build_trade(
                 fresh["next_id"], S, side, last["pattern"], last["origin_direction"],
                 bool(last["level_invalidated"]), level_iso, last["level_price"],
                 chart_df["open_time"].iloc[-1].isoformat(), now_t.isoformat(), live_price,
-                data_source, "WINDOW", trigger)
+                data_source, "WINDOW", trigger, stop_price=stop_px, target_price=target_px)
             if session_end is not None:               # closes at the market when the session ends
                 item["window_end"] = pd.Timestamp(session_end).isoformat()
             elif not in_win_now:                      # forced outside hours: there is no 11pm close to wait for
@@ -764,9 +766,12 @@ with tab_pnl:
         opened["entry_ist"] = ist_str(opened["entry_time"])
         opened["closes_at_ist"] = [ist_str(pd.Series([pd.Timestamp(w)]))[0] if isinstance(w, str) and w else "flip or Stop"
                                    for w in opened.get("window_end", [None] * len(opened))]
-        show_df(opened[["id", "mode", "trigger", "side", "pattern", "origin_direction", "level_price",
-                        "entry_ist", "entry_price", "closes_at_ist", "unrealized_inr", "unrealized_usd"]].round(4),
-                ["id", "trigger", "side", "origin_direction", "level_price", "entry_price", "unrealized_inr"],
+        open_cols = [c for c in ["id", "mode", "trigger", "side", "pattern", "origin_direction", "level_price",
+                                 "entry_ist", "entry_price", "stop_price", "target_price", "closes_at_ist",
+                                 "unrealized_inr", "unrealized_usd"] if c in opened.columns]
+        show_df(opened[open_cols].round(4),
+                [c for c in ["id", "trigger", "side", "origin_direction", "level_price", "entry_price",
+                             "stop_price", "target_price", "unrealized_inr"] if c in opened.columns],
                 compact)
 
 # ================================================================= ACTIVITY TAB
@@ -781,8 +786,8 @@ with tab_act:
         td["exit_ist"] = ist_str(td["exit_time"]).fillna("") if td["exit_time"].notna().any() else ""
         td["pnl_inr"] = td["pnl_usd"] * INR if "pnl_usd" in td.columns else float("nan")
         cols = ["id", "mode", "trigger", "status", "side", "pattern", "origin_direction", "level_invalidated", "entry_ist",
-                "entry_price", "lots", "qty", "exit_ist", "exit_price", "exit_reason", "bars_held", "pnl_inr", "pnl_usd",
-                "future_high_excursion_pct", "source"]
+                "entry_price", "stop_price", "target_price", "lots", "qty", "exit_ist", "exit_price", "exit_reason",
+                "r_multiple", "bars_held", "pnl_inr", "pnl_usd", "future_high_excursion_pct", "source"]
         out = td[[c for c in cols if c in td.columns]].round(4)
         show_df(out, ["id", "mode", "side", "entry_ist", "exit_reason", "pnl_inr", "pnl_usd",
                       "future_high_excursion_pct"], compact)
@@ -866,12 +871,29 @@ with tab_set:
         min_gap = st.number_input("Minimum distance past the level (%) — a closer entry is skipped "
                                   "(0 = off; the tested value is 0.50)",
                                   0.0, 5.0, float(S.get("min_level_gap_pct", 0.0) or 0.0), 0.05)
+        tp_rr = st.number_input("Target (× the stop distance) — 1.0 means risk 1 to make 1",
+                                0.5, 5.0, float(S.get("tp_rr", 1.0) or 1.0), 0.1)
+        swing_lookback = st.number_input("Structure lookback (candles each side of a swing high/low)",
+                                         2, 50, int(S.get("swing_lookback", 10) or 10), 1)
+        entry_at_level = st.checkbox("Enter at the level candle instead of the signal (off by default) — the "
+                                     "trade then opens at the level price on the level's own side, at that "
+                                     "candle's close, and no signal is waited for",
+                                     value=bool(S.get("entry_at_level", False)))
         carry_in = st.checkbox("When the window opens, also use that day's newest signal from earlier",
                                value=bool(S.get("carry_in_signal", True)))
         force_hours_enabled = st.checkbox("Allow the Force trading hours buttons (Live P&L tab) — unlimited "
                                           "automatic entries while a session runs",
                                           value=bool(S.get("force_hours_enabled", True)))
-        st.caption("One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
+        st.caption("Entry timing: the trade opens at the **signal candle's close** — a strong close past the "
+                   "level, or a rejection at it — on the signal's own side, and only when that close is at least "
+                   "the distance filter past its level (0 = off; the tested value is 0.50). If you tick "
+                   "**Enter at the level candle**, a new level becomes the entry instead: the trade opens at the "
+                   "level price, on the level's origin side, at that candle's close, with no signal waited for "
+                   "(the distance filter then cannot apply, because the entry is at the level). "
+                   "Every trade carries a stop at the previous structure (the nearest swing high above a SELL "
+                   "or swing low under a BUY) and a target the same distance away (1:1 by default). A trade "
+                   "closes at that stop, that target, the opposite signal, or 11:00pm IST, whichever comes first. "
+                   "One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
                    "A qualifying pattern lands inside the 4-hour window on barely one evening in three, so the "
                    "carry-in uses the newest signal from earlier the same day at the window's first cycle "
                    "(once a day, at the current price, and it still closes at 11:00pm). "
@@ -894,6 +916,8 @@ with tab_set:
                        usd_inr=float(usd_inr_set),
                        fee_pct=fee_pct, max_hold_bars=int(max_hold_bars),
                        max_window_trades=int(max_window_trades), min_level_gap_pct=float(min_gap),
+                       tp_rr=float(tp_rr), swing_lookback=int(swing_lookback),
+                       entry_at_level=bool(entry_at_level),
                        carry_in_signal=bool(carry_in),
                        force_hours_enabled=bool(force_hours_enabled),
                        allowed_origins=allowed_origins,

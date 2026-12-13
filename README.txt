@@ -37,11 +37,12 @@ Trading rules (all editable in Settings)
     cannot trade the same signal twice, a same-direction signal after the previous trade closed
     is a normal new trade, and while a position of that direction is still open it is simply
     kept (one position at a time).
-  * Today's newest signal, both sides. The Force button takes TODAY's newest SIGNAL, whatever
-    side the direction rule gives - a strong close trades its pattern's side and a rejection its
-    level's origin - so a trade is never refused for where the price sits on the chart. A bare
-    level touch is not a signal and cannot be forced. A level from an earlier day is never
-    carried into today.
+  * Today's newest signal, both sides. The Force button first drops every level made on an
+    earlier day, then takes the newest SIGNAL by signal (world) time, whatever side the direction
+    rule gives - a strong close trades its pattern's side and a rejection its level's origin - so
+    a trade is never refused for where the price sits on the chart. A bare level touch is not a
+    signal and cannot be forced. A level from an earlier day is never carried into today, and a
+    signal that fires today off yesterday's level is skipped instead of blocking the day.
   * Minimum distance past the level: a Settings field (0 = off, tested value 0.50). The trade
     enters only when the price is at least that far past its own level: 0.50% above it for a BUY
     and 0.50% below it for a SELL. A closer entry is skipped with that reason in the signal log.
