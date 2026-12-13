@@ -218,6 +218,26 @@ def outbound_ip():
     return {}, errors
 
 
+# Phone notifications. ntfy.sh needs no account, no key and no card: the phone app follows a
+# topic name, and this app posts a short line to the same name.
+NTFY_BASE = "https://ntfy.sh"
+
+
+def notify_send(topic: str, title: str, message: str, priority: int = 3, tags=None):
+    """Send one notification to the phone that follows `topic`. Raises when it does not go out."""
+    topic = str(topic or "").strip().strip("/")
+    if not topic:
+        raise ValueError("no notification topic is set")
+    if not re.match(r"^[A-Za-z0-9_-]{2,64}$", topic):
+        raise ValueError("the topic can only use letters, numbers, - and _ (2 to 64 of them)")
+    body = {"topic": topic, "title": title, "message": message,
+            "priority": int(priority), "tags": list(tags or ["bell"])}
+    r = requests.post(f"{NTFY_BASE}/", json=body, timeout=15)
+    if r.status_code >= 300:
+        raise RuntimeError(f"the notification service replied {r.status_code}: {r.text[:120]}")
+    return topic
+
+
 def contract_size(source: str) -> float:
     """BTC per lot for a candle source that trades fixed contracts, else 0 (USD-notional sizing)."""
     for name, size in CONTRACT_SIZE.items():

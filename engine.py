@@ -63,7 +63,8 @@ DEFAULT_SETTINGS = dict(
     carry_in_signal=True,             # at the window's first cycle, use that day's newest signal
     force_hours_enabled=True,         # the Force trading hours buttons (Live P&L tab)
     force_session_start=None,         # ISO UTC: when the running Force trading hours session started
-    force_session_end=None,           # ISO UTC: when it ends, its open trades are closed at the market
+        force_session_end=None,                 # ISO UTC: when it ends, its open trades are closed at the market
+    notify_topic="",                        # ntfy.sh topic: one phone message per trade open and close
 )
 
 
@@ -666,6 +667,66 @@ def _merge_foreign(state, fresh):
     return state
 
 
+def _friendly_reason(reason):
+    """Plain words for an exit reason, for the phone message."""
+    return {
+        "REVERSED": "the opposite signal came",
+        "WINDOW_END": "the 11:00 pm IST close",
+        "STOPPED": "you stopped the trader",
+        "MANUAL": "you closed it",
+        "FORCE_END": "the force session ended",
+        "ORIGIN_FIX": "the level rule closed it",
+        "MAX_HOLD": "the maximum holding time",
+        "END": "the end of the data",
+        "HISTORY": "the end of the data",
+    }.get(str(reason or "").upper(), str(reason or "closed").replace("_", " ").lower())
+
+
+def notify_changes(s, prior, state):
+    """Send one phone message for each trade that opened or closed in this cycle.
+
+    `prior` maps a trade key to its status before the cycle. Nothing is sent when no topic is
+    saved. A failed message is logged and never breaks the trading cycle.
+    """
+    topic = str((s or {}).get("notify_topic") or "").strip()
+    if not topic:
+        return 0
+    rate = float((s or {}).get("usd_inr") or 0) or float(state.get("last_quote") or 0) or 0.0
+    sent = 0
+    for t in state.get("trades", []):
+        was = prior.get(t.get("uid") or t["id"])
+        if was == t.get("status"):
+            continue
+        side = str(t.get("side") or "")
+        try:
+            if t.get("status") == "OPEN":
+                lots = int(t.get("lots") or 1)
+                entry = float(t.get("entry_price") or 0)
+                level = float(t.get("level_price") or 0)
+                rupees = rate * entry * float(t.get("qty") or 0) if rate else 0.0
+                body = (f"Entry ${entry:,.2f} · level ${level:,.2f}\n"
+                        f"{lots} lot (0.001 BTC each)" + (f" · about ₹{rupees:,.0f}" if rupees else "") + "\n"
+                        f"Place this in Delta: {side}, {lots} lot.\n"
+                        "It closes at 11:00 pm IST, or when the opposite signal comes.")
+                providers.notify_send(topic, f"{side} now: {lots} lot at ${entry:,.0f}", body,
+                                      priority=5, tags=["rotating_light"])
+            elif t.get("status") == "CLOSED" and was == "OPEN":
+                net = float(t.get("pnl_usd") or 0)
+                exit_px = float(t.get("exit_price") or 0)
+                money = f"₹{net * rate:+,.0f}" if rate else f"${net:+,.2f}"
+                body = (f"Exit ${exit_px:,.2f} · {_friendly_reason(t.get('exit_reason'))}\n"
+                        f"Net after fees: {money}" + (f" (${net:+,.2f})" if rate else "") + "\n"
+                        "Close the position in Delta if you still hold it.")
+                providers.notify_send(topic, f"{side} closed: {money}", body,
+                                      priority=4, tags=["white_check_mark"])
+            else:
+                continue
+            sent += 1
+        except Exception as exc:                          # noqa: BLE001 - one bad message must not stop trading
+            print(f"[notify] {type(exc).__name__}: {exc}", flush=True)
+    return sent
+
+
 def run_cycle(store):
     """One worker pass. Never raises; errors are logged and stored in the state."""
     try:
@@ -674,6 +735,7 @@ def run_cycle(store):
     except Exception as exc:                              # storage unreachable: do nothing, do not overwrite
         print(f"[worker] storage read failed: {exc}", flush=True)
         return False
+    prior = {t.get("uid") or t["id"]: t.get("status") for t in (state.get("trades") or [])}
     try:
         df, source, quote, _ = providers.fetch_candles(s["interval"], int(s["bars"]), s["allow_usd_fallback"],
                                                       s["provider"], s["provider_fallback"])
@@ -692,6 +754,10 @@ def run_cycle(store):
     except Exception as exc:                              # noqa: BLE001
         print(f"[worker] storage write failed: {exc}", flush=True)
         return False
+    try:
+        notify_changes(s, prior, state)
+    except Exception as exc:                              # noqa: BLE001 - never break the cycle for a message
+        print(f"[notify] {type(exc).__name__}: {exc}", flush=True)
     return state["last_error"] is None
 
 

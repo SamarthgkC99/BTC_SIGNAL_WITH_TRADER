@@ -955,6 +955,38 @@ with tab_set:
         st.caption("If the address changes after you create the key, Delta rejects the order with "
                    "'ip not whitelisted'. No money moves. Add the new address in Delta, then trade again.")
 
+    with st.expander("📱 Phone message when a trade opens or closes (free)"):
+        st.caption("Install the free app **ntfy** on your phone (Play Store or App Store). In the app, "
+                   "tap **+** and type a topic name that only you know. Type the same name here and save. "
+                   "Then you get one message on your phone when a trade opens and one when it closes. "
+                   "No account, no card, no cost.")
+        st.caption(f"Topic saved now: **{S.get('notify_topic') or 'not set'}**")
+        with st.form("notify_form"):
+            topic_new = st.text_input("Topic name (letters, numbers, - and _)",
+                                      value=str(S.get("notify_topic") or ""),
+                                      placeholder="btc-trader-7f3k9x")
+            save_topic = st.form_submit_button("Save topic and send a test")
+        if save_topic:
+            clean = str(topic_new or "").strip()
+            try:
+                if clean:
+                    providers.notify_send(clean, "Test from your trader",
+                                          "If you see this, phone messages work. You get one when a trade "
+                                          "opens and one when it closes.", priority=3,
+                                          tags=["white_check_mark"])
+                current = engine.merge_settings(STORE.read("settings"))
+                current["notify_topic"] = clean
+                STORE.write("settings", current)
+                read_key.clear()
+                st.success("Saved." + (" A test message was sent — check your phone." if clean
+                                       else " Phone messages are now off."))
+            except Exception as exc:                                # noqa: BLE001
+                st.error(f"Could not send the test: {type(exc).__name__}: {exc}. "
+                         f"Check that the phone app follows the same topic name.")
+        st.caption("The message only arrives while the trader is awake. On the free Render plan it sleeps "
+                   "outside the trade window, so messages come during the Tuesday-Thursday evening window "
+                   "and just after the 11:00 pm close. On your own server it is always awake.")
+
     with st.expander("Reset demo account"):
         st.caption(f"Restarts at any starting balance you type below — this only applies to this reset "
                    f"unless you tick the box to save it. The normal saved balance is "
