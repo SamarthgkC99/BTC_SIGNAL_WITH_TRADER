@@ -35,6 +35,12 @@ def read_key(key):
         return None, f"{type(exc).__name__}: {exc}"
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def outbound_address():
+    """The public internet address this app uses, plus its country (Delta needs one in India)."""
+    return providers.outbound_ip()
+
+
 @st.cache_data(ttl=5, show_spinner=False)
 def fetch_klines(interval: str, limit: int, provider: str, fallback: bool):
     return providers.fetch_candles(interval, limit, allow_usd=True, provider=provider, fallback=fallback)
@@ -918,6 +924,36 @@ with tab_set:
                f"max hold {S['max_hold_bars'] or 'none'} · observe {S['forward_bars']} bars · "
                f"{S.get('size_lots', 1)} lot(s) of 0.001 BTC on Delta · ${S['lot_usd']:,.0f} notional elsewhere · "
                f"₹{INR:,.2f}/$")
+
+    with st.expander("🌐 The internet address this app uses (for the Delta whitelist)"):
+        st.caption("Delta reads the address of the machine that sends the order. A trading key only works "
+                   "from addresses you allow, and Delta only allows addresses that are in India. "
+                   "This is the address this app sends orders from.")
+        ip_info, ip_errors = outbound_address()
+        if ip_info:
+            ip_country = ip_info["country"]
+            ip_where = providers.COUNTRY_NAMES.get(ip_country, ip_country or "an unknown country")
+            ic1, ic2 = st.columns([3, 1])
+            with ic1:
+                st.code(ip_info["ip"], language=None)
+                if ip_country == "IN":
+                    st.success(f"This address is in {ip_where}. You can paste it into the Delta whitelist box.")
+                else:
+                    st.error(f"This address is in {ip_where}, not India. Delta will refuse orders sent from here.")
+                st.caption(f"Checked {pd.Timestamp.now(tz=IST).strftime('%d %b %Y %H:%M IST')} with "
+                           f"{ip_info['source']}"
+                           + (f" · network owner: {ip_info['org']}" if ip_info["org"] else "")
+                           + ". The address can change when the app restarts or moves to another machine.")
+            if ic2.button("Check again", key="ip_check_again"):
+                outbound_address.clear()
+                st.rerun()
+        else:
+            st.warning("Could not read this app's internet address right now.")
+        if ip_errors:
+            with st.expander("Lookup details"):
+                st.code("\n".join(ip_errors), language=None)
+        st.caption("If the address changes after you create the key, Delta rejects the order with "
+                   "'ip not whitelisted'. No money moves. Add the new address in Delta, then trade again.")
 
     with st.expander("Reset demo account"):
         st.caption(f"Restarts at any starting balance you type below — this only applies to this reset "

@@ -4,6 +4,7 @@ Every provider returns the same columns: open_time (UTC), open, high, low, close
 The last row may be a still-forming candle; callers use signals.closed_only().
 """
 import os
+import re
 import time
 
 import pandas as pd
@@ -171,6 +172,50 @@ def usd_inr_quote(default: float = USD_INR_FALLBACK):
 def usd_inr_rate(default: float = USD_INR_FALLBACK) -> float:
     """Just the rate from usd_inr_quote(). Returns `default` if every public endpoint fails."""
     return usd_inr_quote(default)[0]
+
+
+# Where this app appears to come from. Delta Exchange India only accepts whitelisted addresses that
+# are located in India, so the page shows the address and its country before a key is created.
+IP_LOOKUP_URLS = [
+    ("ipinfo.io", "https://ipinfo.io/json"),
+    ("my-ip.io", "https://api.my-ip.io/v2/ip.json"),
+    ("ipapi.co", "https://ipapi.co/json/"),
+    ("ipify.org", "https://api.ipify.org?format=json"),
+]
+COUNTRY_NAMES = {"IN": "India", "US": "the United States", "SG": "Singapore", "DE": "Germany",
+                 "NL": "the Netherlands", "GB": "the United Kingdom", "IE": "Ireland",
+                 "FR": "France", "JP": "Japan", "AU": "Australia", "CA": "Canada"}
+
+
+def _ip_fields(data: dict):
+    """Normalise the different reply shapes into (ip, country code, network owner)."""
+    ip = data.get("ip") or data.get("ipAddress") or ""
+    if isinstance(ip, dict):
+        ip = ip.get("address") or ip.get("ip") or ""
+    country = data.get("country") or data.get("country_code") or data.get("countryCode") or ""
+    if isinstance(country, dict):
+        country = country.get("iso_code") or country.get("code") or country.get("name") or ""
+    org = data.get("org") or data.get("organization") or data.get("asn") or ""
+    if isinstance(org, dict):
+        org = org.get("organization") or org.get("name") or org.get("asn") or ""
+    return str(ip).strip(), str(country).strip().upper(), str(org).strip()
+
+
+def outbound_ip():
+    """Return (info, errors) for the public address this app uses: ip, country, org, source.
+
+    info is empty when every lookup failed. errors lists what each lookup said.
+    """
+    errors = []
+    for name, url in IP_LOOKUP_URLS:
+        try:
+            ip, country, org = _ip_fields(_get(url, {}))
+            if not re.match(r"^[0-9a-fA-F:.]{3,45}$", ip or ""):
+                raise ValueError(f"no usable IP in the reply ({ip or 'empty'})")
+            return {"ip": ip, "country": country, "org": org, "source": name}, errors
+        except Exception as exc:                                  # noqa: BLE001 - try the next lookup
+            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+    return {}, errors
 
 
 def contract_size(source: str) -> float:
