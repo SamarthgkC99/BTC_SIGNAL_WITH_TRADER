@@ -63,7 +63,7 @@ DEFAULT_SETTINGS = dict(
     close_edge_pct=70, min_spacing_atr=1.0, forward_bars=6, cooldown_bars=6, confirm_closes=3,
     rules_mode="Improved (fixes)",
     max_window_trades=4,              # automatic window entries per IST day; Force/test is unlimited
-    min_level_gap_pct=0.5,            # skip an entry that is not at least this far (in %) past its own level
+    min_level_gap_pct=0.45,           # skip an entry that is not at least this far (in %) past its own level
     tp_rr=1.0,                        # target distance = this multiple of the stop distance (1 = 1:1)
     swing_lookback=10,                # candles each side that confirm a swing high/low (the structure)
     carry_in_signal=True,             # at the window's first cycle, use that day's newest signal
@@ -83,6 +83,10 @@ def merge_settings(saved):
     saved.pop("allow_counter_origin", None)            # counter-origin trades are no longer possible
     saved.pop("max_signal_age_bars", None)             # the signal-freshness rule was removed
     saved["test_lane"] = "STOPPED"                    # outside-window trading no longer exists
+    if saved and not saved.get("gap_default_v2"):       # saved settings from the 0.50 era:
+        if abs(float(saved.get("min_level_gap_pct", 0.45) or 0.0) - 0.5) < 1e-9:
+            saved["min_level_gap_pct"] = 0.45           # move to the better tested value (the 2025 replay)
+        saved["gap_default_v2"] = True                  # one time only; a later save keeps what you pick
     if saved and "rules_mode" not in saved:        # settings saved before the rules switch existed:
         saved.pop("cooldown_bars", None)           # use the current defaults for the cooldown/confirm settings
         saved.pop("confirm_closes", None)
@@ -663,7 +667,7 @@ def _level_entries(state, s, levels, closed, latest_open, last_seen, iv, source,
 
     The rest of the rules stay exactly as they were: only a level made today (IST), only inside
     Tue-Thu 19:00-23:00 IST (or a running Force trading hours session), the day's cap, one position
-    at a time, and the flip on an opposite entry. The 0.50% gap filter does not apply here: the
+    at a time, and the flip on an opposite entry. The gap filter does not apply here: the
     entry is at the level, so its distance past the level is always 0.00%.
     """
     if not s.get("entry_at_level", False) or not levels or closed is None or len(closed) < 3:

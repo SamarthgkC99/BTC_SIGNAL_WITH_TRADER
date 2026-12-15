@@ -1047,7 +1047,7 @@ with tab_set:
         max_window_trades = st.number_input("Max automatic window trades per IST day (Force/test has no limit)",
                                             1, 50, int(engine.max_window_trades(S)), 1)
         min_gap = st.number_input("Minimum distance past the level (%) — a closer entry is skipped "
-                                  "(0 = off; the tested value is 0.50)",
+                                  "(0 = off; the tested value is 0.45)",
                                   0.0, 5.0, float(S.get("min_level_gap_pct", 0.0) or 0.0), 0.05)
         tp_rr = st.number_input("Target (× the stop distance) — 1.0 means risk 1 to make 1",
                                 0.5, 5.0, float(S.get("tp_rr", 1.0) or 1.0), 0.1)
@@ -1064,7 +1064,7 @@ with tab_set:
                                           value=bool(S.get("force_hours_enabled", True)))
         st.caption("Entry timing: the trade opens at the **signal candle's close** — a strong close past the "
                    "level, or a rejection at it — on the signal's own side, and only when that close is at least "
-                   "the distance filter past its level (0 = off; the tested value is 0.50). If you tick "
+                   "the distance filter past its level (0 = off; the tested value is 0.45). If you tick "
                    "**Enter at the level candle**, a new level becomes the entry instead: the trade opens at the "
                    "level price, on the level's origin side, at that candle's close, with no signal waited for "
                    "(the distance filter then cannot apply, because the entry is at the level). "

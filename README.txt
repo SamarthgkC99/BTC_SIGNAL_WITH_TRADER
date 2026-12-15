@@ -43,12 +43,12 @@ Trading rules (all editable in Settings)
     a trade is never refused for where the price sits on the chart. A bare level touch is not a
     signal and cannot be forced. A level from an earlier day is never carried into today, and a
     signal that fires today off yesterday's level is skipped instead of blocking the day.
-  * Minimum distance past the level: a Settings field (0 = off, tested value 0.50). The trade
-    enters only when the price is at least that far past its own level: 0.50% above it for a BUY
-    and 0.50% below it for a SELL. A closer entry is skipped with that reason in the signal log.
+  * Minimum distance past the level: a Settings field (0 = off, tested value 0.45). The trade
+    enters only when the price is at least that far past its own level: 0.45% above it for a BUY
+    and 0.45% below it for a SELL. A closer entry is skipped with that reason in the signal log.
     The Force trading hours button keeps working, so it can still take a closer trade by hand.
-    A full year of real 2026 candles gave 110 trades, 55% wins and +$3.55 net at 0.50%, against
-    205 trades and -$21.36 with the rule off.
+    Saved settings that still hold the old 0.50 move to 0.45 once; a later save keeps your pick.
+    The 2025 replay gave 113 trades, 44 wins and -$22.29 net at 0.45%, against -$27.23 at 0.50%.
   * Automatic window trades per IST day: a Settings field (1-50, default 4). The worker's
     window entries are capped at that many per IST date, flips included. The Force button is the
     test lane: it is never counted and has no daily limit.

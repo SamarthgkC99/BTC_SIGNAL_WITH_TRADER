@@ -14,7 +14,7 @@ def chk(name, ok, extra=""):
 
 S = engine.merge_settings({})
 S["min_level_gap_pct"] = 0.0        # most checks below are about direction/exits, not the gap filter;
-                                    # the 0.50% filter has its own check further down
+                                    # the 0.45% filter has its own check further down
 S["entry_at_level"] = False         # these checks cover the signal rules; the level-candle entry
                                     # has its own block at the end of the file
 S["window_lane"] = "RUNNING"
@@ -94,13 +94,18 @@ chk("a rejection forced on the other side is refused",
     engine.manual_entry_reason(engine.new_state(S), S, rej, 1, BASE, IV, quote) is not None)
 chk("a bare touch has no trade direction", engine.side_for_event(mk("Bullish", "Touch / no defined pattern", 0)) == 0)
 
-# the 0.50% gap filter (the tested value) is the default and skips a closer entry
-chk("the gap filter defaults to 0.50%", engine.merge_settings({})["min_level_gap_pct"] == 0.5,
+# the 0.45% gap filter (the tested value) is the default and skips a closer entry
+chk("the gap filter defaults to 0.45%", engine.merge_settings({})["min_level_gap_pct"] == 0.45,
     engine.merge_settings({})["min_level_gap_pct"])
-S_gap = dict(S, min_level_gap_pct=0.5)
+chk("saved 0.50% settings move to 0.45% once",
+    engine.merge_settings({"min_level_gap_pct": 0.5})["min_level_gap_pct"] == 0.45,
+    engine.merge_settings({"min_level_gap_pct": 0.5})["min_level_gap_pct"])
+chk("a later saved 0.50% is kept",
+    engine.merge_settings({"min_level_gap_pct": 0.5, "gap_default_v2": True})["min_level_gap_pct"] == 0.5)
+S_gap = dict(S, min_level_gap_pct=0.45)
 st_gap = engine.new_state(S_gap)
 engine._consider(st_gap, S_gap, bear, BASE, IV, "test", quote)
-chk("a 0.24% entry is refused by the 0.50% gap filter",
+chk("a 0.24% entry is refused by the 0.45% gap filter",
     not st_gap["trades"] and "past its level" in st_gap["signals"][-1]["action"],
     st_gap["signals"][-1]["action"])
 
