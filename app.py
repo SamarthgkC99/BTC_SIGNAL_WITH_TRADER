@@ -546,6 +546,15 @@ def pnl_fragment():
         live_price = float(df["close"].iloc[-1])
     else:
         live_price = None
+    iv_td = pd.Timedelta(minutes=INTERVAL_MIN[interval])
+    chart_df = df.copy() if data_ok else None
+    closed, events = pd.DataFrame(), pd.DataFrame()
+    if data_ok:
+        closed, _forming = signals.closed_only(df, interval)
+        if len(closed) < 50:
+            data_ok, fetch_error = False, "Not enough fully closed candles after excluding the current candle."
+        else:
+            _dfi, _levels, events = signals.run_study(closed, params, interval)
     _st, state_err = read_key("state")
     state = _st or engine.new_state(S)
     price_for_pnl = live_price if live_price else state.get("last_price")
