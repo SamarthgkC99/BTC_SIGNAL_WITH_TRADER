@@ -1049,6 +1049,9 @@ with tab_set:
         min_gap = st.number_input("Minimum distance past the level (%) — a closer entry is skipped "
                                   "(0 = off; the tested value is 0.45)",
                                   0.0, 5.0, float(S.get("min_level_gap_pct", 0.0) or 0.0), 0.05)
+        max_gap = st.number_input("Maximum distance past the level (%) — an entry further than this is skipped, "
+                                  "because the price already ran away from the level (0 = off; the tested value is 2.0)",
+                                  0.0, 10.0, float(S.get("max_level_gap_pct", 2.0) or 0.0), 0.05)
         tp_rr = st.number_input("Target (× the stop distance) — 1.0 means risk 1 to make 1",
                                 0.5, 5.0, float(S.get("tp_rr", 1.0) or 1.0), 0.1)
         swing_lookback = st.number_input("Structure lookback (candles each side of a swing high/low)",
@@ -1074,7 +1077,8 @@ with tab_set:
                    "One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
                    "A qualifying pattern lands inside the 4-hour window on barely one evening in three, so the "
                    "carry-in uses the newest signal from earlier the same day at the window's first cycle "
-                   "(once a day, at the current price, and it still closes at 11:00pm). "
+                   "(once a day, at the current price, and it still closes at 11:00pm; the current price must be at "
+                   "most the maximum distance past the level, so an old signal whose move is gone is held, not chased). "
                    "Start / Pause / Stop are on the Live P&L tab.")
         origins = ["Both", "Bullish", "Bearish"]
         allowed_origins = st.selectbox("Only trade levels with origin direction", origins,
@@ -1094,6 +1098,7 @@ with tab_set:
                        usd_inr=float(usd_inr_set),
                        fee_pct=fee_pct, max_hold_bars=int(max_hold_bars),
                        max_window_trades=int(max_window_trades), min_level_gap_pct=float(min_gap),
+                       max_level_gap_pct=float(max_gap),
                        tp_rr=float(tp_rr), swing_lookback=int(swing_lookback),
                        entry_at_level=bool(entry_at_level),
                        carry_in_signal=bool(carry_in),

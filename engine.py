@@ -64,6 +64,7 @@ DEFAULT_SETTINGS = dict(
     rules_mode="Improved (fixes)",
     max_window_trades=4,              # automatic window entries per IST day; Force/test is unlimited
     min_level_gap_pct=0.45,           # skip an entry that is not at least this far (in %) past its own level
+    max_level_gap_pct=2.0,            # skip an entry that is more than this far (in %) past its own level: the move is gone
     tp_rr=1.0,                        # target distance = this multiple of the stop distance (1 = 1:1)
     swing_lookback=10,                # candles each side that confirm a swing high/low (the structure)
     carry_in_signal=True,             # at the window's first cycle, use that day's newest signal
@@ -606,6 +607,7 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     # How far past its own level the entry is: a buy above the level and a sell below it count as plus.
     gap_pct = (entry_px - level_px) / level_px * 100.0 * side if level_px else 0.0
     min_gap = float(s.get("min_level_gap_pct", 0.0) or 0.0)
+    max_gap = float(s.get("max_level_gap_pct", 0.0) or 0.0)
     if side == 0:
         reason = "this signal has no trade direction (not a strong close or a rejection with a level origin)"
     elif int(ev.get("signal_side", 1) or 0) == 0:
@@ -628,6 +630,9 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     elif min_gap > 0.0 and gap_pct < min_gap and not forced:
         reason = (f"the entry is only {gap_pct:.2f}% past its level, and this rule needs {min_gap:.2f}% "
                   f"(Settings: minimum distance past the level)")
+    elif max_gap > 0.0 and gap_pct > max_gap and not forced:
+        reason = (f"the entry is {gap_pct:.2f}% past its level, beyond the {max_gap:.2f}% maximum: the price "
+                  f"already ran away from the level (Settings: maximum distance past the level)")
     else:
         reason = block_reason(state, s, ev["origin_direction"], ev["level_invalidated"], level_iso, quote, side,
                               pattern=ev.get("pattern"))

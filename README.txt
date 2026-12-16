@@ -49,6 +49,14 @@ Trading rules (all editable in Settings)
     The Force trading hours button keeps working, so it can still take a closer trade by hand.
     Saved settings that still hold the old 0.50 move to 0.45 once; a later save keeps your pick.
     The 2025 replay gave 113 trades, 44 wins and -$22.29 net at 0.45%, against -$27.23 at 0.50%.
+  * Maximum distance past the level: a Settings field (0 = off, tested value 2.0). The trade
+    enters only when the price is at most that far past its own level: 2.0% above it for a BUY
+    and 2.0% below it for a SELL. A further entry is skipped with that reason in the signal log.
+    This stops a carried-in old signal from being chased when the price already ran away from
+    the level: on 15 Dec 2026 the carry-in bought at 45,796.5 from a level at 44,085 (3.88%
+    away, signal 5 hours old). The Force trading hours button keeps working, so a hand trade
+    is still possible. The 2025 replay at 0.45% gave 110 trades, 44 wins and -$20.62 net with
+    the 2.0% maximum, against 113 trades, 44 wins and -$22.29 net without it.
   * Automatic window trades per IST day: a Settings field (1-50, default 4). The worker's
     window entries are capped at that many per IST date, flips included. The Force button is the
     test lane: it is never counted and has no daily limit.

@@ -97,6 +97,8 @@ chk("a bare touch has no trade direction", engine.side_for_event(mk("Bullish", "
 # the 0.45% gap filter (the tested value) is the default and skips a closer entry
 chk("the gap filter defaults to 0.45%", engine.merge_settings({})["min_level_gap_pct"] == 0.45,
     engine.merge_settings({})["min_level_gap_pct"])
+chk("the maximum distance defaults to 2.0%", engine.merge_settings({})["max_level_gap_pct"] == 2.0,
+    engine.merge_settings({})["max_level_gap_pct"])
 chk("saved 0.50% settings move to 0.45% once",
     engine.merge_settings({"min_level_gap_pct": 0.5})["min_level_gap_pct"] == 0.45,
     engine.merge_settings({"min_level_gap_pct": 0.5})["min_level_gap_pct"])
@@ -108,6 +110,12 @@ engine._consider(st_gap, S_gap, bear, BASE, IV, "test", quote)
 chk("a 0.24% entry is refused by the 0.45% gap filter",
     not st_gap["trades"] and "past its level" in st_gap["signals"][-1]["action"],
     st_gap["signals"][-1]["action"])
+S_max = dict(S, min_level_gap_pct=0.45, max_level_gap_pct=2.0)
+st_max = engine.new_state(S_max)
+engine._consider(st_max, S_max, dict(bear, level_price=59000.0 / 1.025, event_price=59000.0), BASE, IV, "test", quote)
+chk("a 2.50% entry is refused by the 2.0% maximum distance",
+    not st_max["trades"] and "beyond the 2.00% maximum" in st_max["signals"][-1]["action"],
+    st_max["signals"][-1]["action"])
 
 # ---------------------------------------------------------------- no signal-freshness rule
 LATE = pd.Timestamp("2026-11-24T17:20:00Z")          # Tue 22:50 IST, near the end of the window
@@ -267,6 +275,20 @@ chk("unticking the carry-in leaves the window with pattern signals only", not st
 st_nw = engine.new_state(S)
 engine._carry_in(st_nw, S, CLOSE_C, SAME_DAY, IV, "test", quote, pd.Timestamp("2026-11-24T09:00:00Z"))
 chk("the carry-in only works while the window is open", not st_nw["trades"], len(st_nw["trades"]))
+
+# 15 Dec 2026 case: the newest signal was 5 hours old and the price was 3.88% above its level.
+# The carry-in must hold, never chase the old level at the current price.
+S_gap2 = dict(S, min_level_gap_pct=0.45, max_level_gap_pct=2.0)
+far_ev = dict(ev_at("2026-11-24T08:30:00Z"), level_price=44085.0, event_price=44341.5)   # 0.58% at the signal
+st_far = engine.new_state(S_gap2)
+engine._carry_in(st_far, S_gap2, ctx(price=45796.5), pd.DataFrame([far_ev]), IV, "test", quote, NOW_T)
+chk("the carry-in holds when the current price is far past the level (3.88% > 2.00%)",
+    not st_far["trades"] and "beyond the 2.00% maximum" in st_far["signals"][-1]["action"],
+    st_far["signals"][-1]["action"] if st_far["signals"] else "no signal seen")
+st_near = engine.new_state(S_gap2)
+engine._carry_in(st_near, S_gap2, ctx(price=44500.0), pd.DataFrame([far_ev]), IV, "test", quote, NOW_T)
+chk("the carry-in trades when the entry is 0.94% past the level and the signal was 0.58%",
+    len(st_near["trades"]) == 1, st_near["signals"][-1]["action"] if st_near["signals"] else "none")
 
 # ---------------------------------------------------------------- Force guards that still hold
 chk("Force refuses without an origin",
