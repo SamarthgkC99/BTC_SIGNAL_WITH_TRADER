@@ -94,23 +94,36 @@ chk("a rejection forced on the other side is refused",
     engine.manual_entry_reason(engine.new_state(S), S, rej, 1, BASE, IV, quote) is not None)
 chk("a bare touch has no trade direction", engine.side_for_event(mk("Bullish", "Touch / no defined pattern", 0)) == 0)
 
-# the 0.45% gap filter (the tested value) is the default and skips a closer entry
-chk("the gap filter defaults to 0.45%", engine.merge_settings({})["min_level_gap_pct"] == 0.45,
+# the 0.75% gap filter (the tested value) is the default and skips a closer entry
+chk("the gap filter defaults to 0.75%", engine.merge_settings({})["min_level_gap_pct"] == 0.75,
     engine.merge_settings({})["min_level_gap_pct"])
 chk("the maximum distance defaults to 2.0%", engine.merge_settings({})["max_level_gap_pct"] == 2.0,
     engine.merge_settings({})["max_level_gap_pct"])
-chk("saved 0.50% settings move to 0.45% once",
-    engine.merge_settings({"min_level_gap_pct": 0.5})["min_level_gap_pct"] == 0.45,
-    engine.merge_settings({"min_level_gap_pct": 0.5})["min_level_gap_pct"])
+chk("the final target defaults to 1.5R", engine.merge_settings({})["tp_rr"] == 1.5,
+    engine.merge_settings({})["tp_rr"])
+chk("the partial close defaults to 75% at 1:1", engine.merge_settings({})["partial_tp_pct"] == 75.0,
+    engine.merge_settings({})["partial_tp_pct"])
+chk("Thursday is skipped by default", engine.merge_settings({})["skip_thursday"] is True)
+chk("the old-signal carry-in is off by default", engine.merge_settings({})["carry_in_signal"] is False)
+chk("saved old settings move to 0.75% once",
+    engine.merge_settings({"min_level_gap_pct": 0.45})["min_level_gap_pct"] == 0.75,
+    engine.merge_settings({"min_level_gap_pct": 0.45})["min_level_gap_pct"])
+chk("old saved carry-in and 1:1 target move to the new defaults once",
+    engine.merge_settings({"carry_in_signal": True, "tp_rr": 1.0, "skip_thursday": False})
+    | {"k": 1} == engine.merge_settings({"carry_in_signal": True, "tp_rr": 1.0, "skip_thursday": False}) | {"k": 1}
+    and engine.merge_settings({"carry_in_signal": True, "tp_rr": 1.0})["carry_in_signal"] is False
+    and engine.merge_settings({"carry_in_signal": True, "tp_rr": 1.0})["tp_rr"] == 1.5
+    and engine.merge_settings({"skip_thursday": False})["skip_thursday"] is True)
 chk("a later saved 0.50% is kept",
-    engine.merge_settings({"min_level_gap_pct": 0.5, "gap_default_v2": True})["min_level_gap_pct"] == 0.5)
-S_gap = dict(S, min_level_gap_pct=0.45)
+    engine.merge_settings({"min_level_gap_pct": 0.5, "pnl_fix_v1": True})["min_level_gap_pct"] == 0.5,
+    engine.merge_settings({"min_level_gap_pct": 0.5, "pnl_fix_v1": True})["min_level_gap_pct"])
+S_gap = dict(S, min_level_gap_pct=0.75)
 st_gap = engine.new_state(S_gap)
 engine._consider(st_gap, S_gap, bear, BASE, IV, "test", quote)
-chk("a 0.24% entry is refused by the 0.45% gap filter",
+chk("a 0.24% entry is refused by the 0.75% gap filter",
     not st_gap["trades"] and "past its level" in st_gap["signals"][-1]["action"],
     st_gap["signals"][-1]["action"])
-S_max = dict(S, min_level_gap_pct=0.45, max_level_gap_pct=2.0)
+S_max = dict(S, min_level_gap_pct=0.75, max_level_gap_pct=2.0)
 st_max = engine.new_state(S_max)
 engine._consider(st_max, S_max, dict(bear, level_price=59000.0 / 1.025, event_price=59000.0), BASE, IV, "test", quote)
 chk("a 2.50% entry is refused by the 2.0% maximum distance",
@@ -251,20 +264,21 @@ def ev_at(ts_iso, origin="Bullish", side=1):
 
 CLOSE_C = ctx()
 SAME_DAY = pd.DataFrame([ev_at("2026-11-24T05:30:00Z")])      # Tue 11:00 IST, long before 19:00
-st_c = engine.new_state(S)
-engine._carry_in(st_c, S, CLOSE_C, SAME_DAY, IV, "test", quote, NOW_T)
-chk("the window's first cycle trades that day's earlier signal",
+S_carry = dict(S, carry_in_signal=True)
+st_c = engine.new_state(S_carry)
+engine._carry_in(st_c, S_carry, CLOSE_C, SAME_DAY, IV, "test", quote, NOW_T)
+chk("with the carry-in ticked, the window's first cycle trades that day's earlier signal",
     len(st_c["trades"]) == 1 and "carried in" in st_c["signals"][-1]["action"],
     st_c["signals"][-1]["action"] if st_c["signals"] else "no signal seen")
 chk("a carried-in trade is entered at the current price and still closes at 23:00 IST",
     bool(st_c["trades"]) and st_c["trades"][0]["entry_price"] == 59000.0
     and pd.Timestamp(st_c["trades"][0]["window_end"]) == pd.Timestamp("2026-11-24T17:30:00Z"),
     st_c["trades"][0].get("window_end") if st_c["trades"] else "no trade")
-engine._carry_in(st_c, S, CLOSE_C, SAME_DAY, IV, "test", quote, NOW_T)
+engine._carry_in(st_c, S_carry, CLOSE_C, SAME_DAY, IV, "test", quote, NOW_T)
 chk("the carry-in never doubles up on the same day", len(st_c["trades"]) == 1, len(st_c["trades"]))
 
-st_old = engine.new_state(S)
-engine._carry_in(st_old, S, CLOSE_C, pd.DataFrame([ev_at("2026-11-23T05:30:00Z")]), IV, "test", quote, NOW_T)
+st_old = engine.new_state(S_carry)
+engine._carry_in(st_old, S_carry, CLOSE_C, pd.DataFrame([ev_at("2026-11-23T05:30:00Z")]), IV, "test", quote, NOW_T)
 chk("a signal from a previous day is not carried in", not st_old["trades"], len(st_old["trades"]))
 
 S_nocarry = dict(S, carry_in_signal=False)
@@ -272,13 +286,13 @@ st_off = engine.new_state(S_nocarry)
 engine._carry_in(st_off, S_nocarry, CLOSE_C, SAME_DAY, IV, "test", quote, NOW_T)
 chk("unticking the carry-in leaves the window with pattern signals only", not st_off["trades"], len(st_off["trades"]))
 
-st_nw = engine.new_state(S)
-engine._carry_in(st_nw, S, CLOSE_C, SAME_DAY, IV, "test", quote, pd.Timestamp("2026-11-24T09:00:00Z"))
+st_nw = engine.new_state(S_carry)
+engine._carry_in(st_nw, S_carry, CLOSE_C, SAME_DAY, IV, "test", quote, pd.Timestamp("2026-11-24T09:00:00Z"))
 chk("the carry-in only works while the window is open", not st_nw["trades"], len(st_nw["trades"]))
 
 # 15 Dec 2026 case: the newest signal was 5 hours old and the price was 3.88% above its level.
 # The carry-in must hold, never chase the old level at the current price.
-S_gap2 = dict(S, min_level_gap_pct=0.45, max_level_gap_pct=2.0)
+S_gap2 = dict(S_carry, min_level_gap_pct=0.45, max_level_gap_pct=2.0)
 far_ev = dict(ev_at("2026-11-24T08:30:00Z"), level_price=44085.0, event_price=44341.5)   # 0.58% at the signal
 st_far = engine.new_state(S_gap2)
 engine._carry_in(st_far, S_gap2, ctx(price=45796.5), pd.DataFrame([far_ev]), IV, "test", quote, NOW_T)
@@ -289,6 +303,63 @@ st_near = engine.new_state(S_gap2)
 engine._carry_in(st_near, S_gap2, ctx(price=44500.0), pd.DataFrame([far_ev]), IV, "test", quote, NOW_T)
 chk("the carry-in trades when the entry is 0.94% past the level and the signal was 0.58%",
     len(st_near["trades"]) == 1, st_near["signals"][-1]["action"] if st_near["signals"] else "none")
+
+# Thursday is skipped by default: a signal that closes on Thursday 20:45 IST is not traded
+BASE_THU = pd.Timestamp("2026-11-26T15:15:00Z")
+chk("the Thursday sample really is a Thursday 20:45 IST candle",
+    pd.Timestamp(BASE_THU).tz_convert("Asia/Kolkata").weekday() == 3
+    and signals.in_trade_window(BASE_THU))
+st_thu = engine.new_state(S)
+engine._consider(st_thu, S, mk("Bearish", "Strong close above level (candidate)", 1, base=BASE_THU),
+                 BASE_THU, IV, "test", quote)
+chk("no new trade is opened on Thursday with the default skip",
+    not st_thu["trades"] and "outside" in st_thu["signals"][-1]["action"],
+    st_thu["signals"][-1]["action"])
+st_thu_no = engine.new_state(dict(S, skip_thursday=False))
+engine._consider(st_thu_no, dict(S, skip_thursday=False),
+                 mk("Bearish", "Strong close above level (candidate)", 1, base=BASE_THU), BASE_THU, IV, "test", quote)
+chk("Thursday still trades when the skip is unticked", len(st_thu_no["trades"]) == 1,
+    st_thu_no["signals"][-1]["action"])
+
+# ---------------------------------------------------------------- partial close at 1:1, rest runs to 1.5R
+def ptrade(highs, lows, fee=0.0):
+    st = dict(S, fee_pct=fee, min_level_gap_pct=0.0)
+    idx = pd.date_range("2026-11-24T09:00:00Z", periods=len(highs), freq="5min", tz="UTC")
+    f = pd.DataFrame({"open_time": idx, "open": [100.0] * len(highs), "high": highs,
+                      "low": lows, "close": [100.0] * len(highs)})
+    t = engine.build_trade(1, st, 1, "Strong close above level (candidate)", "Bearish", False,
+                           idx[0].isoformat(), 100.0, idx[0].isoformat(), (idx[0] + IV).isoformat(),
+                           100.0, "Delta Exchange India (BTCUSD perp)", "WINDOW", "auto",
+                           stop_price=98.0, target_price=103.0)
+    t["window_end"] = None
+    stt = engine.new_state(st)
+    stt["trades"].append(t)
+    engine._process_exits(stt, f, IV)
+    return t
+
+tp = ptrade([100.5, 102.5, 101.0], [99.5, 99.0, 100.2])
+chk("the trade carries a 1:1 first target and a 1.5R final target",
+    tp.get("first_target_price") == 102.0 and tp.get("target_price") == 103.0 and tp.get("partial_tp_pct") == 75.0,
+    f"first {tp.get('first_target_price')} final {tp.get('target_price')}")
+chk("at 1:1 it closes 75% of the lot and keeps the other 25% open",
+    tp.get("partial_done") is True and abs(tp.get("partial_exit_price") - 102.0) < 1e-9
+    and abs(tp.get("partial_qty") - 0.00075) < 1e-12 and abs(tp.get("qty") - 0.00025) < 1e-12
+    and tp["status"] == "OPEN",
+    f"partial qty {tp.get('partial_qty')} rest {tp.get('qty')} status {tp['status']}")
+chk("the stop of the rest moves to the entry price",
+    abs(float(tp.get("stop_price") or 0) - 100.0) < 1e-9, tp.get("stop_price"))
+engine.close_trade(tp, 100.0, "STOP", (pd.Timestamp("2026-11-24T09:35:00Z")).isoformat())
+chk("if the rest stops at the entry, the saved result is the booked 75% (+0.75R)",
+    abs(float(tp["r_multiple"]) - 0.75) < 1e-6, tp.get("r_multiple"))
+
+tq = ptrade([100.5, 104.0], [99.5, 99.0])
+chk("the rest closes at the 1.5R target on the same candle it reaches 103",
+    tq["status"] == "CLOSED" and tq["exit_reason"] == "TARGET" and abs(tq["exit_price"] - 103.0) < 1e-9
+    and abs(float(tq["r_multiple"]) - 1.125) < 1e-6,
+    f"{tq.get('exit_reason')} @ {tq.get('exit_price')} R {tq.get('r_multiple')}")
+tq0 = ptrade([100.5, 102.5], [99.5, 99.0], fee=0.059)
+chk("fees are charged on both the closed part and the rest",
+    tq0.get("partial_fee_usd", 0) > 0 and tq0["status"] == "OPEN", tq0.get("partial_fee_usd"))
 
 # ---------------------------------------------------------------- Force guards that still hold
 chk("Force refuses without an origin",
@@ -405,7 +476,7 @@ chk("a new level opens a trade at once, at the level price, on the level's side"
     f"{lvt.get('side')} @ {lvt.get('entry_price')} · level {lv_level['price']} {lv_level['direction']}")
 chk("the level entry is timed at the level candle's close",
     lvt.get("entry_time") == (lv_start + 3 * IV).isoformat(), lvt.get("entry_time"))
-chk("the level entry carries the structure stop and the 1:1 target",
+chk("the level entry carries the structure stop and the final target",
     lvt.get("stop_price") is not None and lvt.get("target_price") is not None,
     f"stop {lvt.get('stop_price')} target {lvt.get('target_price')}")
 chk("no signal, no pattern on a level entry",

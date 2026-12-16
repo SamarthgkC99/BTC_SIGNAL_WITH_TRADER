@@ -12,10 +12,11 @@ Files
   render.yaml   Render blueprint (free plan, Singapore region)
 
 Trading rules (all editable in Settings)
-  * Trading hours only. The trader acts on the historical study's window: Tuesday, Wednesday
-    and Thursday, 19:00-23:00 IST, judged by the signal candle's close time. Signals at any
-    other time are logged as skipped and never traded. Every still-open position is closed at
-    23:00 IST, profit or loss (exit reason WINDOW_END).
+  * Trading hours only. The trader acts on the historical study's window: Tuesday and
+    Wednesday (Thursday is skipped by default - Settings: "Skip Thursday"), 19:00-23:00 IST,
+    judged by the signal candle's close time. Signals at any other time are logged as skipped
+    and never traded. Every still-open position is closed at 23:00 IST, profit or loss
+    (exit reason WINDOW_END).
   * Trade direction (v26 rule). A signal's side depends on the pattern:
       - STRONG CLOSE through the level = continuation. The trade goes with the pattern's own
         side: a strong close ABOVE the level is a BUY, a strong close BELOW it is a SELL, even
@@ -43,12 +44,11 @@ Trading rules (all editable in Settings)
     a trade is never refused for where the price sits on the chart. A bare level touch is not a
     signal and cannot be forced. A level from an earlier day is never carried into today, and a
     signal that fires today off yesterday's level is skipped instead of blocking the day.
-  * Minimum distance past the level: a Settings field (0 = off, tested value 0.45). The trade
-    enters only when the price is at least that far past its own level: 0.45% above it for a BUY
-    and 0.45% below it for a SELL. A closer entry is skipped with that reason in the signal log.
+  * Minimum distance past the level: a Settings field (0 = off, default 0.75). The trade
+    enters only when the price is at least that far past its own level: 0.75% above it for a BUY
+    and 0.75% below it for a SELL. A closer entry is skipped with that reason in the signal log.
     The Force trading hours button keeps working, so it can still take a closer trade by hand.
-    Saved settings that still hold the old 0.50 move to 0.45 once; a later save keeps your pick.
-    The 2025 replay gave 113 trades, 44 wins and -$22.29 net at 0.45%, against -$27.23 at 0.50%.
+    Older saved settings move to the new defaults once; a later save keeps your pick.
   * Maximum distance past the level: a Settings field (0 = off, tested value 2.0). The trade
     enters only when the price is at most that far past its own level: 2.0% above it for a BUY
     and 2.0% below it for a SELL. A further entry is skipped with that reason in the signal log.
@@ -57,6 +57,26 @@ Trading rules (all editable in Settings)
     away, signal 5 hours old). The Force trading hours button keeps working, so a hand trade
     is still possible. The 2025 replay at 0.45% gave 110 trades, 44 wins and -$20.62 net with
     the 2.0% maximum, against 113 trades, 44 wins and -$22.29 net without it.
+  * No old-signal carry-in (default OFF). The window's first cycle no longer takes a signal
+    from before 19:00 at the current price. Only a signal that closes inside the window is
+    traded. Tick "carry-in" in Settings to turn the old behaviour back on.
+  * Partial target at 1:1 (default ON, 75%). When the price reaches the 1:1 distance (the same
+    as the stop), 75% of the lot is closed there and that profit is booked; the stop of the
+    rest moves to the entry price and the rest runs to the final target `tp_rr` (default 1.5R,
+    so +0.5R more). The trade then ends at that stop (breakeven), that final target, the
+    opposite signal or 23:00 IST. Settings: "Close this % of the lot at the 1:1 target" (0 =
+    off) and "Final target for the rest of the lot". On Delta close 75% of the position at 1:1;
+    the phone message says so when it happens. If fees are charged on both parts, both are
+    included in the trade's result.
+  * 16 Dec 2026 replays (2025 year):
+      - All four new defaults (gap 0.75, no carry-in, no Thursday, 75% at 1:1 + rest to 1.5R):
+        1 trade in the whole year, -$0.52. The 2025 window had only 7 in-window signals; just
+        1 was on Tue/Wed with a 0.75%+ gap. The new defaults cut trading a lot.
+      - Old entries (gap 0.45 + carry-in + Thursday) with only the new target, 1.5R + 75% at
+        1:1: 110 trades, 44 wins, gross -$13.98, fees $13.27, net -$27.25, total R -39.97
+        (exits STOP 65, WINDOW_END 42, TARGET 2, REVERSED 1). Against the 1:1 target at the
+        same entries: -$20.62. In 2025 the 1.5R target was hit only twice, and the moved stop
+        turned many small winners into breakeven. The partial target did not help this sample.
   * Automatic window trades per IST day: a Settings field (1-50, default 4). The worker's
     window entries are capped at that many per IST date, flips included. The Force button is the
     test lane: it is never counted and has no daily limit.

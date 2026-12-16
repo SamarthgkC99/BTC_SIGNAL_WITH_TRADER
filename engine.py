@@ -63,11 +63,13 @@ DEFAULT_SETTINGS = dict(
     close_edge_pct=70, min_spacing_atr=1.0, forward_bars=6, cooldown_bars=6, confirm_closes=3,
     rules_mode="Improved (fixes)",
     max_window_trades=4,              # automatic window entries per IST day; Force/test is unlimited
-    min_level_gap_pct=0.45,           # skip an entry that is not at least this far (in %) past its own level
+    min_level_gap_pct=0.75,           # skip an entry that is not at least this far (in %) past its own level
     max_level_gap_pct=2.0,            # skip an entry that is more than this far (in %) past its own level: the move is gone
-    tp_rr=1.0,                        # target distance = this multiple of the stop distance (1 = 1:1)
+    tp_rr=1.5,                        # final target distance = this multiple of the stop distance (1.5 = 1.5R)
+    partial_tp_pct=75.0,              # % of the lot closed at the 1:1 target; 0 = off, the rest runs to tp_rr
     swing_lookback=10,                # candles each side that confirm a swing high/low (the structure)
-    carry_in_signal=True,             # at the window's first cycle, use that day's newest signal
+    skip_thursday=True,               # trade only Tuesday and Wednesday (no new entries on Thursday)
+    carry_in_signal=False,            # use that day's newest signal from before 19:00 at the window's first cycle
     entry_at_level=False,             # OFF: enter at the signal candle (the strong close / rejection). True = enter at the level candle itself
     force_hours_enabled=True,         # the Force trading hours buttons (Live P&L tab)
     force_session_start=None,         # ISO UTC: when the running Force trading hours session started
@@ -84,10 +86,13 @@ def merge_settings(saved):
     saved.pop("allow_counter_origin", None)            # counter-origin trades are no longer possible
     saved.pop("max_signal_age_bars", None)             # the signal-freshness rule was removed
     saved["test_lane"] = "STOPPED"                    # outside-window trading no longer exists
-    if saved and not saved.get("gap_default_v2"):       # saved settings from the 0.50 era:
-        if abs(float(saved.get("min_level_gap_pct", 0.45) or 0.0) - 0.5) < 1e-9:
-            saved["min_level_gap_pct"] = 0.45           # move to the better tested value (the 2025 replay)
-        saved["gap_default_v2"] = True                  # one time only; a later save keeps what you pick
+    if saved and not saved.get("pnl_fix_v1"):           # saved settings from before this change:
+        saved["min_level_gap_pct"] = 0.75               # bigger gap
+        saved["carry_in_signal"] = False                # no old carry-in at 19:00
+        saved["skip_thursday"] = True                   # Tue-Wed only
+        saved["tp_rr"] = 1.5                            # the rest runs to 1.5R
+        saved["partial_tp_pct"] = 75.0                  # close 75% at 1:1
+    saved["pnl_fix_v1"] = True                          # one time only; a later save keeps what you pick
     if saved and "rules_mode" not in saved:        # settings saved before the rules switch existed:
         saved.pop("cooldown_bars", None)           # use the current defaults for the cooldown/confirm settings
         saved.pop("confirm_closes", None)
@@ -115,6 +120,11 @@ def lane_of(trade):
 def close_trade(t, price, reason, exit_time_iso, bars_held=None, seen=None):
     """Book a trade's exit. `seen` = candles from entry to exit (for the excursion columns)."""
     gross, fee, net = _pnl(t, price)
+    # The part closed earlier at the 1:1 target is part of the trade's final result.
+    pg = float(t.get("partial_gross_usd") or 0.0)
+    pf = float(t.get("partial_fee_usd") or 0.0)
+    pn = float(t.get("partial_pnl_usd") or 0.0)
+    gross, fee, net = gross + pg, fee + pf, net + pn
     t.update(status="CLOSED", exit_reason=reason, exit_price=float(price), exit_time=exit_time_iso,
              bars_held=bars_held, gross_pnl_usd=gross, fee_usd=fee, pnl_usd=net)
     if t.get("risk_usd"):
@@ -153,6 +163,27 @@ def close_lane_trades(state, lane, price, exit_time_iso, reason="STOPPED"):
     return n
 
 
+def _book_partial(t, price, exit_time_iso):
+    """Close `partial_tp_pct` of the lot at the 1:1 target and move the stop to the entry price.
+
+    The booked profit is kept on the trade (partial_* fields) and added to its final result when
+    the rest closes. `qty` and `lot_usd` become the remaining part.
+    """
+    frac = max(0.0, min(100.0, float(t.get("partial_tp_pct") or 0.0))) / 100.0
+    qty = float(t.get("qty") or 0.0)
+    entry = float(t["entry_price"])
+    side = int(t.get("side_num") or 0)
+    close_qty = qty * frac
+    gross = close_qty * (float(price) - entry) * side
+    fee = (close_qty * entry + close_qty * float(price)) * float(t.get("fee_pct") or 0.0) / 100.0
+    net = gross - fee
+    t.update(partial_done=True, partial_exit_price=float(price), partial_exit_time=exit_time_iso,
+             partial_qty=close_qty, partial_gross_usd=gross, partial_fee_usd=fee, partial_pnl_usd=net,
+             qty=qty - close_qty, lot_usd=(qty - close_qty) * entry, stop_price=entry)
+    if t.get("risk_usd"):
+        t["partial_r_multiple"] = round(net / float(t["risk_usd"]), 3)
+
+
 def _process_exits(state, closed, iv):
     for t in state["trades"]:
         if t["status"] != "OPEN":
@@ -173,10 +204,14 @@ def _process_exits(state, closed, iv):
         for k, row in enumerate(after.itertuples(index=False), start=1):
             side = int(t.get("side_num") or 0)
             stop, target = t.get("stop_price"), t.get("target_price")
+            first = t.get("first_target_price")
             hit = None
             if stop is not None:                       # the stop is checked first: the safe assumption
                 if (side > 0 and row.low <= stop) or (side < 0 and row.high >= stop):
                     hit = (float(stop), "STOP")
+            if hit is None and first is not None and not t.get("partial_done"):
+                if (side > 0 and row.high >= first) or (side < 0 and row.low <= first):
+                    _book_partial(t, float(first), (row.open_time + iv).isoformat())
             if hit is None and target is not None:
                 if (side > 0 and row.high >= target) or (side < 0 and row.low <= target):
                     hit = (float(target), "TARGET")
@@ -221,6 +256,18 @@ def force_session_end(s, ts_utc=None):
 def in_force_hours(s, ts_utc=None):
     """True while a Force trading hours session is running."""
     return force_session_end(s, ts_utc) is not None
+
+
+def _in_window(s, ts):
+    """True inside the trading window. Thursday is skipped when skip_thursday is on."""
+    t = pd.Timestamp(ts)
+    if t.tzinfo is None:
+        t = t.tz_localize("UTC")
+    if not in_trade_window(t):
+        return False
+    if s.get("skip_thursday", True) and t.tz_convert(signals.IST).weekday() == 3:
+        return False
+    return True
 
 
 def _near_window(now_utc, margin_min=30):
@@ -386,7 +433,7 @@ def manual_entry_reason(state, s, ev, side, latest_open, iv, quote):
                         pd.Timestamp(ev["level_time"]).isoformat(), quote, side, "window", pattern=ev.get("pattern"))
 
 
-RULES_BUILD = "signal-candle entry + structure stop + 1:1 target v31 2026-12-13"   # shown on the page so you can confirm which build is live
+RULES_BUILD = "signal-candle entry + structure stop + 75% at 1:1, rest to 1.5R v32 2026-12-16"   # shown on the page so you can confirm which build is live
 
 
 def open_in_lane(state, lane):
@@ -571,10 +618,15 @@ def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso,
         "horizon": int(s["max_hold_bars"]), "fee_pct": float(s["fee_pct"]), "source": source,
         "window_end": _window_end_iso(entry_time_iso) if mode == "WINDOW" else None,
     }
-    if stop_price is not None and target_price is not None:   # previous structure + 1:1 target
+    if stop_price is not None and target_price is not None:   # previous structure + target
+        risk = abs(entry - float(stop_price))
+        tp_rr = float(s.get("tp_rr", 1.0) or 1.0)
+        part = float(s.get("partial_tp_pct", 0.0) or 0.0)
         trade.update(stop_price=float(stop_price), target_price=float(target_price),
-                     risk_usd=round(qty * abs(entry - float(stop_price)), 6),
-                     tp_rr=float(s.get("tp_rr", 1.0) or 1.0))
+                     risk_usd=round(qty * risk, 6), tp_rr=tp_rr)
+        if 0.0 < part < 100.0 and tp_rr > 1.0:                  # partial close at 1:1, rest runs to tp_rr
+            trade.update(partial_tp_pct=part, partial_done=False,
+                         first_target_price=entry + risk if side > 0 else entry - risk)
     return trade
 
 
@@ -584,7 +636,7 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     # follows the level's origin.
     side = side_from_pattern(ev.get("pattern"), ev.get("signal_side", 0), ev["origin_direction"])
     close_ts = ev["event_time"] + iv
-    in_win = in_trade_window(close_ts)
+    in_win = _in_window(s, close_ts)
     # A running Force trading hours session is the clock. Inside the real window the normal rules
     # win, so a Tuesday evening keeps its daily cap and its 23:00 close.
     forced = (not in_win) and force_end is not None
@@ -687,7 +739,7 @@ def _level_entries(state, s, levels, closed, latest_open, last_seen, iv, source,
         if t <= last_seen or t > latest_open:               # only a level made by this very cycle
             continue
         entry_time = t + iv                                # the level's candle is confirmed at its close
-        in_win = in_trade_window(entry_time)
+        in_win = _in_window(s, entry_time)
         forced = (not in_win) and force_end is not None
         if not in_win and not forced:
             continue
@@ -737,7 +789,7 @@ def _catch_up(state, s, closed, events, iv, source, quote, now=None):
     ev = directional.iloc[-1]
     latest_open = closed["open_time"].iloc[-1]
     force_end = force_session_end(s, latest_open)     # a Force trading hours session counts as the window
-    if not in_trade_window(ev["event_time"] + iv) and force_end is None:
+    if not _in_window(s, ev["event_time"] + iv) and force_end is None:
         return
     if (state.get("signal_state") or {}).get("last_traded_event") == ev["event_time"].isoformat():
         return
@@ -745,7 +797,7 @@ def _catch_up(state, s, closed, events, iv, source, quote, now=None):
     _consider(state, s, ev, latest_open, iv, source, quote, closed,
               entry_override=float(closed["close"].iloc[-1]),
               trigger="force-hours" if force_end is not None else "startup", force_end=force_end)
-    if (len(state["trades"]) > before and now is not None and not in_trade_window(now)
+    if (len(state["trades"]) > before and now is not None and not _in_window(s, now)
             and force_end is None):
         state["trades"][-1]["window_end"] = None      # started late: nothing to close at 23:00
 
@@ -760,7 +812,7 @@ def _carry_in(state, s, closed, events, iv, source, quote, now):
     """
     if not s.get("carry_in_signal", True) or s["window_lane"] != "RUNNING":
         return
-    if not in_trade_window(now):                    # only inside Tue-Thu 19:00-23:00 IST
+    if not _in_window(s, now):                      # only inside the trading window (Tue-Wed 19:00-23:00 IST by default)
         return
     if events is None or events.empty or open_trades(state):
         return
@@ -810,7 +862,7 @@ def process(state, s, closed, events, source, quote, now=None, levels=None):
     if state["last_candle_time"] is None:                 # first run: baseline history, then catch up
         state["last_candle_time"] = latest_open.isoformat()
         _catch_up(state, s, closed, events, iv, source, quote, now)
-        if in_trade_window(now):
+        if _in_window(s, now):
             _carry_in(state, s, closed, events, iv, source, quote, now)
         # Entry at the level candle: start with the next new level, never with an old one.
         _level_entries(state, s, levels, closed, latest_open, latest_open, iv, source, quote,
@@ -827,7 +879,7 @@ def process(state, s, closed, events, source, quote, now=None, levels=None):
                    force_end=force_session_end(s, latest_open))
     if prev_lane != "RUNNING" and s["window_lane"] == "RUNNING":    # Start pressed mid-window
         _catch_up(state, s, closed, events, iv, source, quote, now)
-    if in_trade_window(now):                                         # the window's first cycle
+    if _in_window(s, now):                                           # the window's first cycle
         _carry_in(state, s, closed, events, iv, source, quote, now)
     state["last_candle_time"] = max(last_seen, latest_open).isoformat()
     state["signals"] = state["signals"][-100:]
@@ -889,11 +941,25 @@ def notify_changes(s, prior, state):
     sent = 0
     for t in state.get("trades", []):
         was = prior.get(t.get("uid") or t["id"])
-        if was == t.get("status"):
+        was_status, was_partial = was if isinstance(was, tuple) else (was, False)
+        partial_now = bool(t.get("partial_done"))
+        if was_status == t.get("status") and not (t.get("status") == "OPEN" and partial_now and not was_partial):
             continue
         side = str(t.get("side") or "")
         try:
-            if t.get("status") == "OPEN":
+            if t.get("status") == "OPEN" and was_status == "OPEN" and partial_now and not was_partial:
+                pct_close = float(t.get("partial_tp_pct") or 0)
+                ppx = float(t.get("partial_exit_price") or 0)
+                pnet = float(t.get("partial_pnl_usd") or 0)
+                money = f"₹{pnet * rate:+,.0f}" if rate else f"${pnet:+,.2f}"
+                body = (f"1:1 target hit at ${ppx:,.2f}: close {pct_close:g}% of the lot now.\n"
+                        f"Booked: {money}" + (f" (${pnet:+,.2f})" if rate else "") + "\n"
+                        f"The rest ({100 - pct_close:g}%) runs to ${float(t.get('target_price') or 0):,.2f} "
+                        f"with the stop moved to the entry ${float(t.get('entry_price') or 0):,.2f}.\n"
+                        f"On Delta: close {pct_close:g}% of the position.")
+                providers.notify_send(topic, f"{side} 1:1 hit: close {pct_close:g}% now", body,
+                                      priority=5, tags=["moneybag"])
+            elif t.get("status") == "OPEN":
                 lots = int(t.get("lots") or 1)
                 entry = float(t.get("entry_price") or 0)
                 level = float(t.get("level_price") or 0)
@@ -912,7 +978,8 @@ def notify_changes(s, prior, state):
                 exit_px = float(t.get("exit_price") or 0)
                 money = f"₹{net * rate:+,.0f}" if rate else f"${net:+,.2f}"
                 body = (f"Exit ${exit_px:,.2f} · {_friendly_reason(t.get('exit_reason'))}\n"
-                        f"Net after fees: {money}" + (f" (${net:+,.2f})" if rate else "") + "\n"
+                        f"Net after fees: {money}" + (f" (${net:+,.2f})" if rate else "")
+                        + (" · includes the part booked at 1:1" if t.get("partial_done") else "") + "\n"
                         "Close the position in Delta if you still hold it.")
                 providers.notify_send(topic, f"{side} closed: {money}", body,
                                       priority=4, tags=["white_check_mark"])
@@ -932,7 +999,8 @@ def run_cycle(store):
     except Exception as exc:                              # storage unreachable: do nothing, do not overwrite
         print(f"[worker] storage read failed: {exc}", flush=True)
         return False
-    prior = {t.get("uid") or t["id"]: t.get("status") for t in (state.get("trades") or [])}
+    prior = {t.get("uid") or t["id"]: (t.get("status"), bool(t.get("partial_done")))
+             for t in (state.get("trades") or [])}
     try:
         df, source, quote, _ = providers.fetch_candles(s["interval"], int(s["bars"]), s["allow_usd_fallback"],
                                                       s["provider"], s["provider_fallback"])
@@ -965,11 +1033,15 @@ def trades_df(state, mode="All"):
     if df.empty:
         return df
     for col in ("exit_time", "exit_price", "exit_reason", "bars_held", "pnl_usd", "gross_pnl_usd", "fee_usd",
-                "future_high_excursion_pct", "future_low_excursion_pct", "trigger", "uid"):
+                "future_high_excursion_pct", "future_low_excursion_pct", "trigger", "uid",
+                "first_target_price", "partial_exit_price", "partial_exit_time", "partial_pnl_usd",
+                "partial_gross_usd", "partial_fee_usd"):
         if col not in df:
             df[col] = None
     for col in ("exit_price", "bars_held", "pnl_usd", "gross_pnl_usd", "fee_usd",
-                "future_high_excursion_pct", "future_low_excursion_pct"):
+                "future_high_excursion_pct", "future_low_excursion_pct",
+                "first_target_price", "partial_exit_price", "partial_pnl_usd",
+                "partial_gross_usd", "partial_fee_usd"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     for col in ("entry_time", "exit_time", "level_time", "event_open_time"):
         if col in df:
@@ -992,6 +1064,8 @@ def account_summary(state, mode="All", live_price=None):
         out["wins"] = int((closed["pnl_usd"] > 0).sum())
         out["win_rate"] = out["wins"] / len(closed) * 100
         out["curve"] = pd.DataFrame({"time": closed["exit_time"], "balance": initial + closed["pnl_usd"].cumsum()})
+    if len(opened) and "partial_pnl_usd" in opened:
+        out["realized"] += float(pd.to_numeric(opened["partial_pnl_usd"], errors="coerce").fillna(0).sum())
     if live_price and len(opened):
         out["unrealized"] = float((opened["qty"] * (live_price - opened["entry_price"]) * opened["side_num"]).sum())
     out["balance"] = initial + out["realized"]

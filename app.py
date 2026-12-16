@@ -171,11 +171,11 @@ def ist_naive(series):
     return series.dt.tz_convert(IST).dt.tz_localize(None)
 
 
-def next_window_start(now_utc):
+def next_window_start(now_utc, days=(1, 2, 3)):
     t = now_utc.tz_convert(IST)
     for d in range(0, 9):
         cand = (t + pd.Timedelta(days=d)).normalize() + pd.Timedelta(hours=19)
-        if cand.weekday() in (1, 2, 3) and cand > t:
+        if cand.weekday() in days and cand > t:
             return cand
     return None
 
@@ -379,7 +379,7 @@ def study_fragment():
             iv_td = pd.Timedelta(minutes=INTERVAL_MIN[interval])
             directional = events[events["signal_side"] != 0] if not events.empty else events
             now_utc = pd.Timestamp.now(tz="UTC")
-            win_open = in_trade_window(now_utc)
+            win_open = engine._in_window(S, now_utc)
             price_now = float(closed["close"].iloc[-1])
             today_pick, today_why = engine.pick_force_event(events, pd.Timestamp.now(tz=IST).date())  # today's newest only
             if today_pick is None:
@@ -565,10 +565,11 @@ def pnl_fragment():
         st.caption(f"Storage: {STORE.backend()}" + (" — ⚠️ data is lost on restart; connect Upstash in Settings"
                    if not storemod.get_creds()[0] else ""))
         now_utc = pd.Timestamp.now(tz="UTC")
-        if in_trade_window(now_utc):
-            st.success("Trade window OPEN (Tue/Wed/Thu 7–11pm IST)")
+        if engine._in_window(S, now_utc):
+            st.success("Trade window OPEN (" + ("Tue/Wed" if S.get("skip_thursday", True) else "Tue/Wed/Thu")
+                       + " 7–11pm IST)")
         else:
-            nxt = next_window_start(now_utc)
+            nxt = next_window_start(now_utc, days=(1, 2) if S.get("skip_thursday", True) else (1, 2, 3))
             st.info("Trade window closed" + (f" · next opens {nxt.strftime('%a %d %b %H:%M IST')}" if nxt is not None else ""))
         st.caption(f"Last worker run: {state.get('last_run_utc') or 'never'} · data: {state.get('last_source') or '-'}")
         if state.get("last_error"):
@@ -630,7 +631,8 @@ def pnl_fragment():
                    "trades, the open one runs on, app stays awake · Stop = no new trades, open trade closed at the live price. "
                    f"Automatic entries are capped at {engine.max_window_trades(S)} per IST day"
                    + (", and the day's newest signal is carried into the window when it opens."
-                      if S.get("carry_in_signal", True) else "."))
+                      if S.get("carry_in_signal", False) else ".")
+                   + (" Thursday is skipped (Tue and Wed only)." if S.get("skip_thursday", True) else ""))
         def _res(kind, text):
             st.session_state["test_result"] = (kind, text, pd.Timestamp.now(tz=IST).strftime("%H:%M:%S"))
 
@@ -649,7 +651,8 @@ def pnl_fragment():
                 return "warning", f"Nothing placed — {why_pick}."
             side = engine.side_for_event(last)
             fresh_before = STORE.read("state") or engine.new_state(S)
-            prior = {t.get("uid") or t["id"]: t.get("status") for t in (fresh_before.get("trades") or [])}
+            prior = {t.get("uid") or t["id"]: (t.get("status"), bool(t.get("partial_done")))
+                     for t in (fresh_before.get("trades") or [])}
             level_iso = last["level_time"].isoformat()
             try:
                 fresh = fresh_before
@@ -822,9 +825,10 @@ def pnl_fragment():
             saved_cfg = read_key("settings")[0]
             rows.append(("Settings loaded from storage", "✅" if saved_cfg else "⚠️",
                          "saved settings found" if saved_cfg else "nothing saved yet: defaults are in use"))
-            win_now = in_trade_window(now_u)
+            win_now = engine._in_window(S, now_u)
+            days_txt = "Tue–Wed" if S.get("skip_thursday", True) else "Tue–Thu"
             rows.append(("Trading window right now", "✅" if win_now else "ℹ️",
-                         f"{'inside' if win_now else 'outside'} Tue–Thu 19:00–23:00 IST · trading is {S['window_lane']}"))
+                         f"{'inside' if win_now else 'outside'} {days_txt} 19:00–23:00 IST · trading is {S['window_lane']}"))
             f_end_now = engine.force_session_end(S, now_u)
             rows.append(("Force trading hours", "✅" if f_end_now else "ℹ️",
                          (f"ON, ends {f_end_now.tz_convert(IST).strftime('%H:%M')} IST — today's signals are taken "
@@ -964,7 +968,8 @@ with tab_act:
         td["exit_ist"] = ist_str(td["exit_time"]).fillna("") if td["exit_time"].notna().any() else ""
         td["pnl_inr"] = td["pnl_usd"] * INR if "pnl_usd" in td.columns else float("nan")
         cols = ["id", "mode", "trigger", "status", "side", "pattern", "origin_direction", "level_invalidated", "entry_ist",
-                "entry_price", "stop_price", "target_price", "lots", "qty", "exit_ist", "exit_price", "exit_reason",
+                "entry_price", "stop_price", "first_target_price", "target_price", "lots", "qty", "exit_ist",
+                "exit_price", "exit_reason", "partial_done", "partial_exit_price", "partial_pnl_usd",
                 "r_multiple", "bars_held", "pnl_inr", "pnl_usd", "future_high_excursion_pct", "source"]
         out = td[[c for c in cols if c in td.columns]].round(4)
         show_df(out, ["id", "mode", "side", "entry_ist", "exit_reason", "pnl_inr", "pnl_usd",
@@ -1047,38 +1052,45 @@ with tab_set:
         max_window_trades = st.number_input("Max automatic window trades per IST day (Force/test has no limit)",
                                             1, 50, int(engine.max_window_trades(S)), 1)
         min_gap = st.number_input("Minimum distance past the level (%) — a closer entry is skipped "
-                                  "(0 = off; the tested value is 0.45)",
+                                  "(0 = off; the tested value is 0.75)",
                                   0.0, 5.0, float(S.get("min_level_gap_pct", 0.0) or 0.0), 0.05)
         max_gap = st.number_input("Maximum distance past the level (%) — an entry further than this is skipped, "
                                   "because the price already ran away from the level (0 = off; the tested value is 2.0)",
                                   0.0, 10.0, float(S.get("max_level_gap_pct", 2.0) or 0.0), 0.05)
-        tp_rr = st.number_input("Target (× the stop distance) — 1.0 means risk 1 to make 1",
-                                0.5, 5.0, float(S.get("tp_rr", 1.0) or 1.0), 0.1)
+        tp_rr = st.number_input("Final target for the rest of the lot (× the stop distance) — 1.5 means "
+                                "the rest runs to 1.5R after the 1:1 part is booked",
+                                0.5, 5.0, float(S.get("tp_rr", 1.5) or 1.5), 0.1)
+        partial_tp_pct = st.number_input("Close this % of the lot at the 1:1 target (0 = off; the stop of "
+                                         "the rest moves to the entry price)",
+                                         0, 95, int(float(S.get("partial_tp_pct", 75.0) or 0)), 5)
         swing_lookback = st.number_input("Structure lookback (candles each side of a swing high/low)",
                                          2, 50, int(S.get("swing_lookback", 10) or 10), 1)
         entry_at_level = st.checkbox("Enter at the level candle instead of the signal (off by default) — the "
                                      "trade then opens at the level price on the level's own side, at that "
                                      "candle's close, and no signal is waited for",
                                      value=bool(S.get("entry_at_level", False)))
-        carry_in = st.checkbox("When the window opens, also use that day's newest signal from earlier",
-                               value=bool(S.get("carry_in_signal", True)))
+        skip_thursday = st.checkbox("Skip Thursday — trade only Tuesday and Wednesday (no new entries on Thursday)",
+                                    value=bool(S.get("skip_thursday", True)))
+        carry_in = st.checkbox("When the window opens, also use that day's newest signal from earlier "
+                               "(off by default: it chased an old level at the current price)",
+                               value=bool(S.get("carry_in_signal", False)))
         force_hours_enabled = st.checkbox("Allow the Force trading hours buttons (Live P&L tab) — unlimited "
                                           "automatic entries while a session runs",
                                           value=bool(S.get("force_hours_enabled", True)))
         st.caption("Entry timing: the trade opens at the **signal candle's close** — a strong close past the "
                    "level, or a rejection at it — on the signal's own side, and only when that close is at least "
-                   "the distance filter past its level (0 = off; the tested value is 0.45). If you tick "
+                   "the distance filter past its level (0 = off; the tested value is 0.75). If you tick "
                    "**Enter at the level candle**, a new level becomes the entry instead: the trade opens at the "
                    "level price, on the level's origin side, at that candle's close, with no signal waited for "
                    "(the distance filter then cannot apply, because the entry is at the level). "
                    "Every trade carries a stop at the previous structure (the nearest swing high above a SELL "
-                   "or swing low under a BUY) and a target the same distance away (1:1 by default). A trade "
-                   "closes at that stop, that target, the opposite signal, or 11:00pm IST, whichever comes first. "
+                   "or swing low under a BUY). When the price reaches 1:1, 75% of the lot is closed there and "
+                   "the stop of the rest moves to the entry price; the rest runs to 1.5R (or your final target), "
+                   "the opposite signal, or 11:00pm IST, whichever comes first. "
                    "One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
-                   "A qualifying pattern lands inside the 4-hour window on barely one evening in three, so the "
-                   "carry-in uses the newest signal from earlier the same day at the window's first cycle "
-                   "(once a day, at the current price, and it still closes at 11:00pm; the current price must be at "
-                   "most the maximum distance past the level, so an old signal whose move is gone is held, not chased). "
+                   "Thursday is skipped by default (Tue and Wed only). The old-signal carry-in at the window's "
+                   "first cycle is OFF by default (tick it to use the day's newest earlier signal at the current "
+                   "price; it must still be within the maximum distance past the level). "
                    "Start / Pause / Stop are on the Live P&L tab.")
         origins = ["Both", "Bullish", "Bearish"]
         allowed_origins = st.selectbox("Only trade levels with origin direction", origins,
@@ -1099,9 +1111,12 @@ with tab_set:
                        fee_pct=fee_pct, max_hold_bars=int(max_hold_bars),
                        max_window_trades=int(max_window_trades), min_level_gap_pct=float(min_gap),
                        max_level_gap_pct=float(max_gap),
-                       tp_rr=float(tp_rr), swing_lookback=int(swing_lookback),
+                       tp_rr=float(tp_rr), partial_tp_pct=float(partial_tp_pct),
+                       swing_lookback=int(swing_lookback),
                        entry_at_level=bool(entry_at_level),
+                       skip_thursday=bool(skip_thursday),
                        carry_in_signal=bool(carry_in),
+                       pnl_fix_v1=True,
                        force_hours_enabled=bool(force_hours_enabled),
                        allowed_origins=allowed_origins,
                        skip_invalidated_events=skip_inv, allow_usd_fallback=allow_usd,
