@@ -1279,10 +1279,11 @@ def latest_signal_fragment():
     iv_ls = pd.Timedelta(minutes=INTERVAL_MIN[interval])
     closed_at = pd.Timestamp(ls["event_close_time"]) if "event_close_time" in ls else pd.Timestamp(ls["event_time"]) + iv_ls
     with st.container(border=True):
-        s1, s2, s3 = st.columns(3)
+        s1, s2, s3, s4 = st.columns(4)
         s1.metric("Signal", side_txt)
         s2.metric("Signal time (IST)", closed_at.tz_convert(IST).strftime("%d %b %H:%M"))
         s3.metric("Event time (IST)", pd.Timestamp(ls["event_time"]).tz_convert(IST).strftime("%d %b %H:%M"))
+        s4.metric("Event price", f"${float(ls['event_price']):,.2f}")
 
 
 latest_signal_fragment()
