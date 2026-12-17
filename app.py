@@ -524,6 +524,32 @@ def open_trade_levels_html():
         entry_txt = _copy_px(t_lv.get("entry_price"))
         stop_txt = _copy_px(t_lv.get("stop_price"))
         target_txt = _copy_px(t_lv.get("target_price"))
+        # Entry time in IST, e.g. "17 Dec 2026, 14:30 IST"
+        time_txt = "-"
+        try:
+            time_txt = pd.Timestamp(t_lv.get("entry_time")).tz_convert(IST).strftime("%d %b %Y, %H:%M IST")
+        except Exception:                                       # noqa: BLE001
+            time_txt = str(t_lv.get("entry_time") or "-")
+        # Live price: newest fetched candle close, then state last_price
+        live_px = None
+        try:
+            _df_lv = fetch_klines(interval, 5, provider, provider_fallback)[0]
+            live_px = float(_df_lv["close"].iloc[-1])
+        except Exception:                                       # noqa: BLE001
+            live_px = None
+        if not live_px:
+            live_px = (st_lv or {}).get("last_price") if isinstance(st_lv, dict) else None
+        pnl_usd_txt, pnl_inr_txt, pnl_color = "-", "", "#a1a1a6"
+        if live_px:
+            try:
+                _g, _f, _n = engine._pnl(t_lv, float(live_px))
+                _net = _n + float(t_lv.get("partial_pnl_usd") or 0.0)
+                pnl_usd_txt = f"{_net:+.2f} USD"
+                pnl_inr_txt = f"{_net * INR:+,.2f} INR".replace(",", "")
+                pnl_color = "#3ddc84" if _net >= 0 else "#ff5d5d"
+            except Exception:                                   # noqa: BLE001
+                pnl_usd_txt = "-"
+        px_txt = f"Live price {float(live_px):.2f}" if live_px else "Live price not available"
         cards = ""
         for i, (label, value, color) in enumerate([
                 ("Entry", entry_txt, "#4da3ff"),
@@ -553,10 +579,21 @@ def open_trade_levels_html():
          cursor:pointer; }}
   .cpy:active {{ background: rgba(255,255,255,0.25); }}
   .hint {{ font-size:11px; opacity:0.65; margin:6px 4px 0; }}
+  .row2 {{ display:flex; gap:8px; margin-top:8px; }}
+  .card2 {{ flex:1 1 0; min-width:0; background: rgba(0,0,0,0.28); border:1px solid rgba(255,255,255,0.10);
+           border-radius:14px; padding:8px 6px; text-align:center; }}
+  .val2 {{ font-size:clamp(13px, 3.8vw, 19px); font-weight:700; line-height:1.25; word-break:break-word; }}
+  .sub2 {{ font-size:12px; opacity:0.8; margin-top:2px; }}
+  .live {{ font-size:11px; opacity:0.65; margin:6px 4px 0; }}
 </style></head><body>
 <div class="wrap">
   <div class="top">Open trade <b>{side_txt}</b> — tap Copy and paste in the TradingView position tool</div>
   <div class="row">{cards}</div>
+  <div class="row2">
+    <div class="card2"><div class="lbl">Entry time</div><div class="val2">{time_txt}</div></div>
+    <div class="card2"><div class="lbl">Live PnL</div><div class="val2" style="color:{pnl_color}">{pnl_usd_txt}</div><div class="sub2" style="color:{pnl_color}">{pnl_inr_txt}</div></div>
+  </div>
+  <div class="live">{px_txt} · updates every 5 seconds</div>
 </div>
 <script>
   function _copy(txt) {{
@@ -580,6 +617,16 @@ def open_trade_levels_html():
 </body></html>'''
     except Exception:                                           # noqa: BLE001
         return None
+
+
+@st.fragment(run_every=5 if auto_refresh else None)
+def levels_fragment():
+    """Open-trade levels box; refreshes every 5 seconds without touching the chart."""
+    _lv_html = open_trade_levels_html()
+    if _lv_html:
+        st.iframe(_lv_html, height=290)
+    else:
+        st.caption("No open trade right now. Entry, stop loss, and target appear here when the trader enters a trade.")
 
 
 # ================================================================= STUDY TAB
@@ -614,11 +661,7 @@ with tab_study:
         </div>
         """.replace("TVH", str(tv_height))
     st.iframe(tv_html, height=tv_height)
-    _lv_html = open_trade_levels_html()
-    if _lv_html:
-        st.iframe(_lv_html, height=200)
-    else:
-        st.caption("No open trade right now. Entry, stop loss, and target appear here when the trader enters a trade.")
+    levels_fragment()
     study_fragment()
 @st.fragment(run_every=5 if auto_refresh else None)
 def pnl_fragment():
