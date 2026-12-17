@@ -13,8 +13,6 @@ def chk(name, ok, extra=""):
 
 
 S = engine.merge_settings({})
-S["min_level_gap_pct"] = 0.0        # most checks below are about direction/exits, not the gap filter;
-                                    # the 0.45% filter has its own check further down
 S["entry_at_level"] = False         # these checks cover the signal rules; the level-candle entry
                                     # has its own block at the end of the file
 S["window_lane"] = "RUNNING"
@@ -94,41 +92,33 @@ chk("a rejection forced on the other side is refused",
     engine.manual_entry_reason(engine.new_state(S), S, rej, 1, BASE, IV, quote) is not None)
 chk("a bare touch has no trade direction", engine.side_for_event(mk("Bullish", "Touch / no defined pattern", 0)) == 0)
 
-# the 0.75% gap filter (the tested value) is the default and skips a closer entry
-chk("the gap filter defaults to 0.75%", engine.merge_settings({})["min_level_gap_pct"] == 0.75,
-    engine.merge_settings({})["min_level_gap_pct"])
-chk("the maximum distance defaults to 2.0%", engine.merge_settings({})["max_level_gap_pct"] == 2.0,
-    engine.merge_settings({})["max_level_gap_pct"])
+# the gap filter is removed (v33): no distance check on the entry
+chk("the gap filter settings are gone",
+    "min_level_gap_pct" not in engine.merge_settings({})
+    and "max_level_gap_pct" not in engine.merge_settings({}))
+chk("saved old gap values are dropped",
+    "min_level_gap_pct" not in engine.merge_settings({"min_level_gap_pct": 0.75, "max_level_gap_pct": 2.0, "pnl_fix_v1": True})
+    and "max_level_gap_pct" not in engine.merge_settings({"min_level_gap_pct": 0.75, "max_level_gap_pct": 2.0, "pnl_fix_v1": True}))
 chk("the final target defaults to 1.5R", engine.merge_settings({})["tp_rr"] == 1.5,
     engine.merge_settings({})["tp_rr"])
 chk("the partial close defaults to 75% at 1:1", engine.merge_settings({})["partial_tp_pct"] == 75.0,
     engine.merge_settings({})["partial_tp_pct"])
 chk("Thursday is skipped by default", engine.merge_settings({})["skip_thursday"] is True)
 chk("the old-signal carry-in is off by default", engine.merge_settings({})["carry_in_signal"] is False)
-chk("saved old settings move to 0.75% once",
-    engine.merge_settings({"min_level_gap_pct": 0.45})["min_level_gap_pct"] == 0.75,
-    engine.merge_settings({"min_level_gap_pct": 0.45})["min_level_gap_pct"])
 chk("old saved carry-in and 1:1 target move to the new defaults once",
     engine.merge_settings({"carry_in_signal": True, "tp_rr": 1.0, "skip_thursday": False})
     | {"k": 1} == engine.merge_settings({"carry_in_signal": True, "tp_rr": 1.0, "skip_thursday": False}) | {"k": 1}
     and engine.merge_settings({"carry_in_signal": True, "tp_rr": 1.0})["carry_in_signal"] is False
     and engine.merge_settings({"carry_in_signal": True, "tp_rr": 1.0})["tp_rr"] == 1.5
     and engine.merge_settings({"skip_thursday": False})["skip_thursday"] is True)
-chk("a later saved 0.50% is kept",
-    engine.merge_settings({"min_level_gap_pct": 0.5, "pnl_fix_v1": True})["min_level_gap_pct"] == 0.5,
-    engine.merge_settings({"min_level_gap_pct": 0.5, "pnl_fix_v1": True})["min_level_gap_pct"])
-S_gap = dict(S, min_level_gap_pct=0.75)
-st_gap = engine.new_state(S_gap)
-engine._consider(st_gap, S_gap, bear, BASE, IV, "test", quote)
-chk("a 0.24% entry is refused by the 0.75% gap filter",
-    not st_gap["trades"] and "past its level" in st_gap["signals"][-1]["action"],
-    st_gap["signals"][-1]["action"])
-S_max = dict(S, min_level_gap_pct=0.75, max_level_gap_pct=2.0)
-st_max = engine.new_state(S_max)
-engine._consider(st_max, S_max, dict(bear, level_price=59000.0 / 1.025, event_price=59000.0), BASE, IV, "test", quote)
-chk("a 2.50% entry is refused by the 2.0% maximum distance",
-    not st_max["trades"] and "beyond the 2.00% maximum" in st_max["signals"][-1]["action"],
-    st_max["signals"][-1]["action"])
+st_close = engine.new_state(S)
+engine._consider(st_close, S, bear, BASE, IV, "test", quote)
+chk("a 0.24% entry is taken (no gap filter)",
+    len(st_close["trades"]) == 1, st_close["signals"][-1]["action"])
+st_far = engine.new_state(S)
+engine._consider(st_far, S, dict(bear, level_price=59000.0 / 1.025, event_price=59000.0), BASE, IV, "test", quote)
+chk("a 2.50% entry is taken (no maximum distance)",
+    len(st_far["trades"]) == 1, st_far["signals"][-1]["action"])
 
 # ---------------------------------------------------------------- no signal-freshness rule
 LATE = pd.Timestamp("2026-11-24T17:20:00Z")          # Tue 22:50 IST, near the end of the window
@@ -290,17 +280,14 @@ st_nw = engine.new_state(S_carry)
 engine._carry_in(st_nw, S_carry, CLOSE_C, SAME_DAY, IV, "test", quote, pd.Timestamp("2026-11-24T09:00:00Z"))
 chk("the carry-in only works while the window is open", not st_nw["trades"], len(st_nw["trades"]))
 
-# 15 Dec 2026 case: the newest signal was 5 hours old and the price was 3.88% above its level.
-# The carry-in must hold, never chase the old level at the current price.
-S_gap2 = dict(S_carry, min_level_gap_pct=0.45, max_level_gap_pct=2.0)
+# the gap filter is gone: a far carry-in entry is now taken too
 far_ev = dict(ev_at("2026-11-24T08:30:00Z"), level_price=44085.0, event_price=44341.5)   # 0.58% at the signal
-st_far = engine.new_state(S_gap2)
-engine._carry_in(st_far, S_gap2, ctx(price=45796.5), pd.DataFrame([far_ev]), IV, "test", quote, NOW_T)
-chk("the carry-in holds when the current price is far past the level (3.88% > 2.00%)",
-    not st_far["trades"] and "beyond the 2.00% maximum" in st_far["signals"][-1]["action"],
-    st_far["signals"][-1]["action"] if st_far["signals"] else "no signal seen")
-st_near = engine.new_state(S_gap2)
-engine._carry_in(st_near, S_gap2, ctx(price=44500.0), pd.DataFrame([far_ev]), IV, "test", quote, NOW_T)
+st_far = engine.new_state(S_carry)
+engine._carry_in(st_far, S_carry, ctx(price=45796.5), pd.DataFrame([far_ev]), IV, "test", quote, NOW_T)
+chk("the carry-in trades even when the current price is far past the level (3.88%)",
+    len(st_far["trades"]) == 1, st_far["signals"][-1]["action"] if st_far["signals"] else "no signal seen")
+st_near = engine.new_state(S_carry)
+engine._carry_in(st_near, S_carry, ctx(price=44500.0), pd.DataFrame([far_ev]), IV, "test", quote, NOW_T)
 chk("the carry-in trades when the entry is 0.94% past the level and the signal was 0.58%",
     len(st_near["trades"]) == 1, st_near["signals"][-1]["action"] if st_near["signals"] else "none")
 
@@ -323,7 +310,7 @@ chk("Thursday still trades when the skip is unticked", len(st_thu_no["trades"]) 
 
 # ---------------------------------------------------------------- partial close at 1:1, rest runs to 1.5R
 def ptrade(highs, lows, fee=0.0):
-    st = dict(S, fee_pct=fee, min_level_gap_pct=0.0)
+    st = dict(S, fee_pct=fee)
     idx = pd.date_range("2026-11-24T09:00:00Z", periods=len(highs), freq="5min", tz="UTC")
     f = pd.DataFrame({"open_time": idx, "open": [100.0] * len(highs), "high": highs,
                       "low": lows, "close": [100.0] * len(highs)})

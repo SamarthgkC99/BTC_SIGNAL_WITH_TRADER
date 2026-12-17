@@ -63,8 +63,6 @@ DEFAULT_SETTINGS = dict(
     close_edge_pct=70, min_spacing_atr=1.0, forward_bars=6, cooldown_bars=6, confirm_closes=3,
     rules_mode="Improved (fixes)",
     max_window_trades=4,              # automatic window entries per IST day; Force/test is unlimited
-    min_level_gap_pct=0.75,           # skip an entry that is not at least this far (in %) past its own level
-    max_level_gap_pct=2.0,            # skip an entry that is more than this far (in %) past its own level: the move is gone
     tp_rr=1.5,                        # final target distance = this multiple of the stop distance (1.5 = 1.5R)
     partial_tp_pct=75.0,              # % of the lot closed at the 1:1 target; 0 = off, the rest runs to tp_rr
     swing_lookback=10,                # candles each side that confirm a swing high/low (the structure)
@@ -85,9 +83,10 @@ def merge_settings(saved):
     saved.pop("sl_pct", None)
     saved.pop("allow_counter_origin", None)            # counter-origin trades are no longer possible
     saved.pop("max_signal_age_bars", None)             # the signal-freshness rule was removed
+    saved.pop("min_level_gap_pct", None)               # the gap filter was removed (v33)
+    saved.pop("max_level_gap_pct", None)
     saved["test_lane"] = "STOPPED"                    # outside-window trading no longer exists
     if saved and not saved.get("pnl_fix_v1"):           # saved settings from before this change:
-        saved["min_level_gap_pct"] = 0.75               # bigger gap
         saved["carry_in_signal"] = False                # no old carry-in at 19:00
         saved["skip_thursday"] = True                   # Tue-Wed only
         saved["tp_rr"] = 1.5                            # the rest runs to 1.5R
@@ -433,7 +432,7 @@ def manual_entry_reason(state, s, ev, side, latest_open, iv, quote):
                         pd.Timestamp(ev["level_time"]).isoformat(), quote, side, "window", pattern=ev.get("pattern"))
 
 
-RULES_BUILD = "signal-candle entry + structure stop + 75% at 1:1, rest to 1.5R v32 2026-12-16"   # shown on the page so you can confirm which build is live
+RULES_BUILD = "signal-candle entry + structure stop + 75% at 1:1, rest to 1.5R, no gap filter v33 2026-12-17"   # shown on the page so you can confirm which build is live
 
 
 def open_in_lane(state, lane):
@@ -654,12 +653,6 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     entry_iso = (latest_open + iv).isoformat() if entry_override is not None else close_ts.isoformat()
     used_today = auto_trades_on(state, ist_date(entry_iso))
     cap = max_window_trades(s)
-    level_px = float(ev["level_price"])
-    entry_px = float(entry_override) if entry_override is not None else float(ev["event_price"])
-    # How far past its own level the entry is: a buy above the level and a sell below it count as plus.
-    gap_pct = (entry_px - level_px) / level_px * 100.0 * side if level_px else 0.0
-    min_gap = float(s.get("min_level_gap_pct", 0.0) or 0.0)
-    max_gap = float(s.get("max_level_gap_pct", 0.0) or 0.0)
     if side == 0:
         reason = "this signal has no trade direction (not a strong close or a rejection with a level origin)"
     elif int(ev.get("signal_side", 1) or 0) == 0:
@@ -679,12 +672,6 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     elif used_today >= cap and not forced:
         reason = (f"the day's {cap} automatic window trades are already used "
                   f"(a Force/test trade still works)")
-    elif min_gap > 0.0 and gap_pct < min_gap and not forced:
-        reason = (f"the entry is only {gap_pct:.2f}% past its level, and this rule needs {min_gap:.2f}% "
-                  f"(Settings: minimum distance past the level)")
-    elif max_gap > 0.0 and gap_pct > max_gap and not forced:
-        reason = (f"the entry is {gap_pct:.2f}% past its level, beyond the {max_gap:.2f}% maximum: the price "
-                  f"already ran away from the level (Settings: maximum distance past the level)")
     else:
         reason = block_reason(state, s, ev["origin_direction"], ev["level_invalidated"], level_iso, quote, side,
                               pattern=ev.get("pattern"))
@@ -724,8 +711,7 @@ def _level_entries(state, s, levels, closed, latest_open, last_seen, iv, source,
 
     The rest of the rules stay exactly as they were: only a level made today (IST), only inside
     Tue-Thu 19:00-23:00 IST (or a running Force trading hours session), the day's cap, one position
-    at a time, and the flip on an opposite entry. The gap filter does not apply here: the
-    entry is at the level, so its distance past the level is always 0.00%.
+    at a time, and the flip on an opposite entry.
     """
     if not s.get("entry_at_level", False) or not levels or closed is None or len(closed) < 3:
         return

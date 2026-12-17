@@ -44,19 +44,11 @@ Trading rules (all editable in Settings)
     a trade is never refused for where the price sits on the chart. A bare level touch is not a
     signal and cannot be forced. A level from an earlier day is never carried into today, and a
     signal that fires today off yesterday's level is skipped instead of blocking the day.
-  * Minimum distance past the level: a Settings field (0 = off, default 0.75). The trade
-    enters only when the price is at least that far past its own level: 0.75% above it for a BUY
-    and 0.75% below it for a SELL. A closer entry is skipped with that reason in the signal log.
-    The Force trading hours button keeps working, so it can still take a closer trade by hand.
-    Older saved settings move to the new defaults once; a later save keeps your pick.
-  * Maximum distance past the level: a Settings field (0 = off, tested value 2.0). The trade
-    enters only when the price is at most that far past its own level: 2.0% above it for a BUY
-    and 2.0% below it for a SELL. A further entry is skipped with that reason in the signal log.
-    This stops a carried-in old signal from being chased when the price already ran away from
-    the level: on 15 Dec 2026 the carry-in bought at 45,796.5 from a level at 44,085 (3.88%
-    away, signal 5 hours old). The Force trading hours button keeps working, so a hand trade
-    is still possible. The 2025 replay at 0.45% gave 110 trades, 44 wins and -$20.62 net with
-    the 2.0% maximum, against 113 trades, 44 wins and -$22.29 net without it.
+  * No gap filter (removed in v33). The entry is taken however far the price is past its own
+    level. The old minimum and maximum distance settings and their Settings fields are gone,
+    and any saved values are dropped. 2026 test (1 lot, current rules, gap filter off):
+    57 trades, 25 wins, gross -$2.30, fees $4.90, net -$7.20 (about -Rs 670). The same year
+    at gap 0.50% gave 6 trades and +$1.67 (about +Rs 155); at gap 0.75% it gave -$0.95.
   * No old-signal carry-in (default OFF). The window's first cycle no longer takes a signal
     from before 19:00 at the current price. Only a signal that closes inside the window is
     traded. Tick "carry-in" in Settings to turn the old behaviour back on.

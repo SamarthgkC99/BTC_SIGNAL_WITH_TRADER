@@ -1051,12 +1051,6 @@ with tab_set:
                                         0, 500, int(S["max_hold_bars"]), 1)
         max_window_trades = st.number_input("Max automatic window trades per IST day (Force/test has no limit)",
                                             1, 50, int(engine.max_window_trades(S)), 1)
-        min_gap = st.number_input("Minimum distance past the level (%) — a closer entry is skipped "
-                                  "(0 = off; the tested value is 0.75)",
-                                  0.0, 5.0, float(S.get("min_level_gap_pct", 0.0) or 0.0), 0.05)
-        max_gap = st.number_input("Maximum distance past the level (%) — an entry further than this is skipped, "
-                                  "because the price already ran away from the level (0 = off; the tested value is 2.0)",
-                                  0.0, 10.0, float(S.get("max_level_gap_pct", 2.0) or 0.0), 0.05)
         tp_rr = st.number_input("Final target for the rest of the lot (× the stop distance) — 1.5 means "
                                 "the rest runs to 1.5R after the 1:1 part is booked",
                                 0.5, 5.0, float(S.get("tp_rr", 1.5) or 1.5), 0.1)
@@ -1078,11 +1072,10 @@ with tab_set:
                                           "automatic entries while a session runs",
                                           value=bool(S.get("force_hours_enabled", True)))
         st.caption("Entry timing: the trade opens at the **signal candle's close** — a strong close past the "
-                   "level, or a rejection at it — on the signal's own side, and only when that close is at least "
-                   "the distance filter past its level (0 = off; the tested value is 0.75). If you tick "
+                   "level, or a rejection at it — on the signal's own side. There is no gap filter: the entry "
+                   "is taken however far it is past its level. If you tick "
                    "**Enter at the level candle**, a new level becomes the entry instead: the trade opens at the "
-                   "level price, on the level's origin side, at that candle's close, with no signal waited for "
-                   "(the distance filter then cannot apply, because the entry is at the level). "
+                   "level price, on the level's origin side, at that candle's close, with no signal waited for. "
                    "Every trade carries a stop at the previous structure (the nearest swing high above a SELL "
                    "or swing low under a BUY). When the price reaches 1:1, 75% of the lot is closed there and "
                    "the stop of the rest moves to the entry price; the rest runs to 1.5R (or your final target), "
@@ -1090,7 +1083,7 @@ with tab_set:
                    "One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
                    "Thursday is skipped by default (Tue and Wed only). The old-signal carry-in at the window's "
                    "first cycle is OFF by default (tick it to use the day's newest earlier signal at the current "
-                   "price; it must still be within the maximum distance past the level). "
+                   "price). "
                    "Start / Pause / Stop are on the Live P&L tab.")
         origins = ["Both", "Bullish", "Bearish"]
         allowed_origins = st.selectbox("Only trade levels with origin direction", origins,
@@ -1109,8 +1102,7 @@ with tab_set:
             new.update(lot_usd=lot_usd, size_lots=int(size_lots), initial_balance=initial_balance,
                        usd_inr=float(usd_inr_set),
                        fee_pct=fee_pct, max_hold_bars=int(max_hold_bars),
-                       max_window_trades=int(max_window_trades), min_level_gap_pct=float(min_gap),
-                       max_level_gap_pct=float(max_gap),
+                       max_window_trades=int(max_window_trades),
                        tp_rr=float(tp_rr), partial_tp_pct=float(partial_tp_pct),
                        swing_lookback=int(swing_lookback),
                        entry_at_level=bool(entry_at_level),
@@ -1260,3 +1252,37 @@ with tab_set:
                 st.success(f"Account reset to {inr(reset_balance)} (${reset_balance:,.2f}).")
             except Exception as exc:                            # noqa: BLE001
                 st.error(f"Reset failed: {type(exc).__name__}")
+
+
+# ================================================================= LATEST SIGNAL BOX (bottom of page)
+@st.fragment(run_every=5 if auto_refresh else None)
+def latest_signal_fragment():
+    st.divider()
+    st.subheader("Latest signal")
+    try:
+        df_ls, _src_ls, _q_ls, _err_ls = fetch_klines(interval, bars, provider, provider_fallback)
+        closed_ls, _forming_ls = signals.closed_only(df_ls, interval)
+        if len(closed_ls) < 50:
+            raise ValueError("not enough closed candles")
+        _dfi_ls, _levels_ls, ev_ls = signals.run_study(closed_ls, params, interval)
+    except Exception:                                           # noqa: BLE001
+        with st.container(border=True):
+            st.info("No signal right now (data not loaded).")
+        return
+    sig_ls = ev_ls[ev_ls["signal_side"] != 0] if not ev_ls.empty else ev_ls
+    if sig_ls.empty:
+        with st.container(border=True):
+            st.info("No signal.")
+        return
+    ls = sig_ls.sort_values("event_time").iloc[-1]
+    side_txt = SIDE_LABEL.get(engine.side_for_event(ls)) or "none"
+    iv_ls = pd.Timedelta(minutes=INTERVAL_MIN[interval])
+    closed_at = pd.Timestamp(ls["event_close_time"]) if "event_close_time" in ls else pd.Timestamp(ls["event_time"]) + iv_ls
+    with st.container(border=True):
+        s1, s2, s3 = st.columns(3)
+        s1.metric("Signal", side_txt)
+        s2.metric("Signal time (IST)", closed_at.tz_convert(IST).strftime("%d %b %H:%M"))
+        s3.metric("Event time (IST)", pd.Timestamp(ls["event_time"]).tz_convert(IST).strftime("%d %b %H:%M"))
+
+
+latest_signal_fragment()
