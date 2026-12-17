@@ -501,6 +501,87 @@ def study_fragment():
                "Fallbacks may switch from BTC/USDT to BTC/USD, which is labelled.")
 
 
+# ================================================================= OPEN TRADE LEVELS HELPER (copy for TradingView)
+def _copy_px(v):
+    try:
+        txt = f"{float(v):.2f}"
+    except Exception:                                           # noqa: BLE001
+        return ""
+    return txt.rstrip("0").rstrip(".")
+
+
+def open_trade_levels_html():
+    """Big copy-ready entry / stop / target of the newest open trade, no commas."""
+    try:
+        st_lv, _err_lv = read_key("state")
+        trades_lv = (st_lv or {}).get("trades", []) if isinstance(st_lv, dict) else []
+        opened_lv = [t for t in trades_lv if t.get("status") == "OPEN"]
+        if not opened_lv:
+            return None
+        t_lv = max(opened_lv, key=lambda t: str(t.get("entry_time") or ""))
+        side_num = int(t_lv.get("side_num") or 0)
+        side_txt = "LONG" if side_num > 0 else ("SHORT" if side_num < 0 else str(t_lv.get("side") or ""))
+        entry_txt = _copy_px(t_lv.get("entry_price"))
+        stop_txt = _copy_px(t_lv.get("stop_price"))
+        target_txt = _copy_px(t_lv.get("target_price"))
+        cards = ""
+        for i, (label, value, color) in enumerate([
+                ("Entry", entry_txt, "#4da3ff"),
+                ("Stop loss", stop_txt, "#ff5d5d"),
+                ("Target", target_txt, "#3ddc84")]):
+            cards += (
+                f'<div class="card">'
+                f'<div class="lbl">{label}</div>'
+                f'<div class="val" id="v{i}" style="color:{color}">{value or "-"}</div>'
+                f'<button class="cpy" onclick="cp(\'v{i}\', this)">Copy</button>'
+                f'</div>'
+            )
+        return f'''<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body {{ margin:0; padding:0; background:transparent; font-family: sans-serif; color:#e8e8ea; }}
+  .wrap {{ background: rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.14); border-radius:18px;
+          padding:10px 10px 8px; box-sizing:border-box; }}
+  .top {{ font-size:13px; opacity:0.8; margin:0 0 6px 4px; }}
+  .row {{ display:flex; gap:8px; }}
+  .card {{ flex:1 1 0; min-width:0; background: rgba(0,0,0,0.28); border:1px solid rgba(255,255,255,0.10);
+          border-radius:14px; padding:8px 6px; text-align:center; }}
+  .lbl {{ font-size:12px; color:#a1a1a6; margin-bottom:2px; }}
+  .val {{ font-size:clamp(15px, 4.6vw, 24px); font-weight:700; letter-spacing:0.3px; user-select:all;
+         -webkit-user-select:all; word-break:break-all; line-height:1.25; }}
+  .cpy {{ margin-top:6px; width:100%; padding:6px 0; font-size:13px; font-weight:600; color:#f5f5f7;
+         background: rgba(255,255,255,0.12); border:1px solid rgba(255,255,255,0.20); border-radius:10px;
+         cursor:pointer; }}
+  .cpy:active {{ background: rgba(255,255,255,0.25); }}
+  .hint {{ font-size:11px; opacity:0.65; margin:6px 4px 0; }}
+</style></head><body>
+<div class="wrap">
+  <div class="top">Open trade <b>{side_txt}</b> — tap Copy and paste in the TradingView position tool</div>
+  <div class="row">{cards}</div>
+</div>
+<script>
+  function _copy(txt) {{
+    if (navigator.clipboard && window.isSecureContext) {{ return navigator.clipboard.writeText(txt); }}
+    var ta = document.createElement('textarea');
+    ta.value = txt; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try {{ document.execCommand('copy'); }} catch (e) {{}}
+    document.body.removeChild(ta);
+    return Promise.resolve();
+  }}
+  function cp(id, btn) {{
+    var txt = (document.getElementById(id).textContent || '').trim();
+    if (!txt || txt === '-') {{ return; }}
+    _copy(txt).then(function () {{
+      var old = btn.textContent; btn.textContent = 'Copied';
+      setTimeout(function () {{ btn.textContent = old; }}, 1200);
+    }}).catch(function () {{}});
+  }}
+</script>
+</body></html>'''
+    except Exception:                                           # noqa: BLE001
+        return None
+
+
 # ================================================================= STUDY TAB
 with tab_study:
     st.subheader("Historical price and candidate momentum-origin levels (IST)")
@@ -533,6 +614,11 @@ with tab_study:
         </div>
         """.replace("TVH", str(tv_height))
     st.iframe(tv_html, height=tv_height)
+    _lv_html = open_trade_levels_html()
+    if _lv_html:
+        st.iframe(_lv_html, height=200)
+    else:
+        st.caption("No open trade right now. Entry, stop loss, and target appear here when the trader enters a trade.")
     study_fragment()
 @st.fragment(run_every=5 if auto_refresh else None)
 def pnl_fragment():
