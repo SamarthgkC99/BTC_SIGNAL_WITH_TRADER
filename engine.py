@@ -105,6 +105,7 @@ def new_state(settings):
         "initial_balance": float(settings["initial_balance"]), "trades": [], "signals": [],
         "next_id": 1, "last_candle_time": None, "last_run_utc": None, "last_source": None,
         "last_quote": None, "last_price": None, "last_error": None,
+        "last_signal": None, "notify_last_signal_key": None,
     }
 
 
@@ -282,6 +283,8 @@ def needs_awake(s, state, now_utc=None):
     now_utc = now_utc if now_utc is not None else pd.Timestamp.now(tz="UTC")
     if any(t["status"] == "OPEN" for t in state.get("trades", [])):
         return "open trades are being managed"
+    if str(s.get("notify_telegram_token") or "").strip() and str(s.get("notify_telegram_chat") or "").strip():
+        return "Telegram is on (replies to your message, sends new signals)"
     if s["window_lane"] == "PAUSED":
         return "trading is paused (stays awake so Start is instant)"
     if force_session_end(s, now_utc):
@@ -916,22 +919,106 @@ def _friendly_reason(reason):
     }.get(str(reason or "").upper(), str(reason or "closed").replace("_", " ").lower())
 
 
+def _notifier(s):
+    """Return the phone-message sender for the saved settings, or None when messaging is off."""
+    topic = str((s or {}).get("notify_topic") or "").strip()
+    tg_token = str((s or {}).get("notify_telegram_token") or "").strip()
+    tg_chat = str((s or {}).get("notify_telegram_chat") or "").strip()
+    if tg_token and tg_chat:
+        return lambda title, body, priority=3, tags=None: providers.telegram_send(tg_token, tg_chat, title, body)
+    if topic:
+        return lambda title, body, priority=3, tags=None: providers.notify_send(topic, title, body, priority=priority, tags=tags)
+    return None
+
+
+def _fmt_ist(ts):
+    return pd.Timestamp(ts).tz_convert(signals.IST).strftime("%d %b %H:%M IST") if ts else "-"
+
+
+def signal_message(state, s, info):
+    """Title and body of the phone message for a newly picked signal."""
+    side = info["side"]
+    lines = []
+    if info.get("level_id"):
+        lines.append(f"Level {info['level_id']} (${info['level_price']:,.2f})")
+    else:
+        lines.append(f"Level ${info['level_price']:,.2f}")
+    lines += [f"Signal time: {_fmt_ist(info['signal_time'])}",
+              f"Event time: {_fmt_ist(info['event_time'])}",
+              f"Event price: ${info['event_price']:,.2f}", ""]
+    trade = None
+    for t in state.get("trades", []):
+        if str(t.get("event_time") or "") == info["event_time"]:
+            trade = t
+            break
+    if trade is None:
+        lines.append("Trader: no trade. This signal is outside the trading hours or a rule blocked it.")
+        lines.append("Watch only. Do not place an order.")
+    elif trade.get("status") == "OPEN":
+        lines += [f"Trader: OPEN - {trade.get('side')} {int(trade.get('lots') or 1)} lot at ${float(trade.get('entry_price') or 0):,.2f}",
+                  f"Stop: ${float(trade.get('stop_price') or 0):,.2f} - Target: ${float(trade.get('target_price') or 0):,.2f}",
+                  "Place this in Delta now."]
+    else:
+        rate = float(s.get("usd_inr") or 0) or float(state.get("last_quote") or 0) or 0.0
+        net = float(trade.get("pnl_usd") or 0)
+        money = f"₹{net * rate:+,.0f}" if rate else f"${net:+,.2f}"
+        lines.append(f"Trader: closed at ${float(trade.get('exit_price') or 0):,.2f}, net {money}")
+    return f"New signal: {side}", "\n".join(lines)
+
+
+def status_text(s, state):
+    """Plain-text status for a Telegram reply. Easy to read on a phone."""
+    now = pd.Timestamp.now(tz=signals.IST)
+    rate = float(s.get("usd_inr") or 0) or float(state.get("last_quote") or 0) or 0.0
+    out = ["BTC TRADER STATUS", now.strftime("%d %b %Y, %H:%M IST"), "", "LATEST SIGNAL (today)"]
+    sig = state.get("last_signal")
+    if not sig:
+        out.append("None. No level made today has fired a valid signal.")
+    else:
+        lvl = f"Level {sig['level_id']} (${sig['level_price']:,.2f})" if sig.get("level_id") else f"Level ${sig['level_price']:,.2f}"
+        out += [f"{sig['side']} - {lvl}",
+                f"Signal time: {_fmt_ist(sig['signal_time'])}",
+                f"Event time: {_fmt_ist(sig['event_time'])}",
+                f"Event price: ${sig['event_price']:,.2f}"]
+    out += ["", "OPEN TRADE"]
+    opened = [t for t in state.get("trades", []) if t.get("status") == "OPEN"]
+    last_px = float(state.get("last_price") or 0)
+    if not opened:
+        out.append("None")
+    for t in opened:
+        entry = float(t.get("entry_price") or 0)
+        out += [f"{t.get('side')} {int(t.get('lots') or 1)} lot at ${entry:,.2f}",
+                f"Stop: ${float(t.get('stop_price') or 0):,.2f} - Target: ${float(t.get('target_price') or 0):,.2f}"]
+        if last_px:
+            try:
+                gross, fee, net = _pnl(t, last_px)
+                net += float(t.get("partial_pnl_usd") or 0)
+                money = f"₹{net * rate:+,.0f}" if rate else f"${net:+,.2f}"
+                out.append(f"Live ${last_px:,.2f} - Net {money} (fees included)")
+            except Exception:                             # noqa: BLE001
+                pass
+    today = now.date()
+    td = [t for t in state.get("trades", []) if t.get("entry_time")
+          and pd.Timestamp(t["entry_time"]).tz_convert(signals.IST).date() == today]
+    closed = [t for t in td if t.get("status") == "CLOSED"]
+    wins = sum(1 for t in closed if float(t.get("pnl_usd") or 0) > 0)
+    out += ["", "TRADING", f"Mode: {s.get('window_lane')} - {s.get('interval')} candles",
+            f"Today: {len(td)} opened, {len(closed)} closed ({wins} win, {len(closed) - wins} loss)",
+            f"Last update: {_fmt_ist(state.get('last_run_utc'))}"]
+    if state.get("last_error"):
+        out.append(f"Last error: {state['last_error']}")
+    out += ["", "Send any message here to see this again."]
+    return "\n".join(out)
+
+
 def notify_changes(s, prior, state):
     """Send one phone message for each trade that opened or closed in this cycle.
 
     `prior` maps a trade key to its status before the cycle. Nothing is sent when no topic is
     saved. A failed message is logged and never breaks the trading cycle.
     """
-    topic = str((s or {}).get("notify_topic") or "").strip()
-    tg_token = str((s or {}).get("notify_telegram_token") or "").strip()
-    tg_chat = str((s or {}).get("notify_telegram_chat") or "").strip()
-    if tg_token and tg_chat:
-        def send(title, body, priority=3, tags=None):
-            return providers.telegram_send(tg_token, tg_chat, title, body)
-    elif topic:
-        def send(title, body, priority=3, tags=None):
-            return providers.notify_send(topic, title, body, priority=priority, tags=tags)
-    else:
+    send = _notifier(s)
+    if send is None:
         return 0
     rate = float((s or {}).get("usd_inr") or 0) or float(state.get("last_quote") or 0) or 0.0
     sent = 0
@@ -1007,6 +1094,30 @@ def run_cycle(store):
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         state["last_run_utc"] = pd.Timestamp.now(tz="UTC").isoformat()
         print("[worker] cycle failed:\n" + traceback.format_exc(), flush=True)
+    # Remember the latest signal for status replies, and mark a newly picked signal for one message.
+    new_sig = None
+    try:
+        ls_pick, _why_pick = pick_force_event(events, pd.Timestamp.now(tz=signals.IST).date())
+        if ls_pick is None:
+            state["last_signal"] = None
+        else:
+            ls_side = int(side_for_event(ls_pick) or 0)
+            ls_close = (pd.Timestamp(ls_pick["event_close_time"]) if "event_close_time" in ls_pick
+                        else pd.Timestamp(ls_pick["event_time"]) + pd.Timedelta(minutes=INTERVAL_MIN[s["interval"]]))
+            info = {"side": SIDE_LABEL.get(ls_side, "none"), "side_num": ls_side,
+                    "level_id": int(ls_pick.get("level_id") or 0),
+                    "level_price": float(ls_pick["level_price"]),
+                    "signal_time": ls_close.isoformat(),
+                    "event_time": pd.Timestamp(ls_pick["event_time"]).isoformat(),
+                    "event_price": float(ls_pick["event_price"]),
+                    "key": f"{pd.Timestamp(ls_pick['event_time']).isoformat()}|{ls_side}|{float(ls_pick['level_price'])}"}
+            state["last_signal"] = info
+            if info["key"] != state.get("notify_last_signal_key"):
+                if state.get("notify_last_signal_key"):          # first run only sets the baseline
+                    new_sig = info
+                state["notify_last_signal_key"] = info["key"]
+    except Exception as exc:                              # noqa: BLE001
+        print(f"[notify] signal check failed: {type(exc).__name__}: {exc}", flush=True)
     try:
         fresh = store.read("state")
         if fresh:
@@ -1019,6 +1130,14 @@ def run_cycle(store):
         notify_changes(s, prior, state)
     except Exception as exc:                              # noqa: BLE001 - never break the cycle for a message
         print(f"[notify] {type(exc).__name__}: {exc}", flush=True)
+    if new_sig is not None:
+        try:
+            send = _notifier(s)
+            if send is not None:
+                title, body = signal_message(state, s, new_sig)
+                send(title, body, priority=5, tags=["bell"])
+        except Exception as exc:                          # noqa: BLE001
+            print(f"[notify] signal message failed: {type(exc).__name__}: {exc}", flush=True)
     return state["last_error"] is None
 
 

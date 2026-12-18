@@ -85,9 +85,46 @@ def worker():
         time.sleep(10)
 
 
+def telegram_bot():
+    """Reply to any Telegram message from the saved chat with the current trader status."""
+    offset = None
+    while True:
+        time.sleep(2)
+        try:
+            s = engine.merge_settings(STORE.read("settings"))
+            token = str(s.get("notify_telegram_token") or "").strip()
+            chat = str(s.get("notify_telegram_chat") or "").strip()
+            if not (token and chat):
+                offset = None
+                time.sleep(20)
+                continue
+            r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates",
+                             params={"offset": offset, "timeout": 25}, timeout=40)
+            data = r.json()
+            if not data.get("ok"):
+                print(f"[bot] getUpdates failed: {data.get('description')}", flush=True)
+                time.sleep(20)
+                continue
+            for upd in data.get("result", []):
+                offset = int(upd["update_id"]) + 1
+                msg = upd.get("message") or {}
+                cid = str((msg.get("chat") or {}).get("id") or "")
+                if cid != chat:                               # only the saved chat gets a reply
+                    continue
+                state = STORE.read("state") or {}
+                try:
+                    status = engine.status_text(s, state)
+                except Exception as exc:                      # noqa: BLE001
+                    status = f"Could not read the trader state: {type(exc).__name__}: {exc}"
+                providers.telegram_send(token, chat, "BTC trader status", status)
+        except Exception as exc:                              # noqa: BLE001
+            print(f"[bot] {type(exc).__name__}: {exc}", flush=True)
+            time.sleep(5)
+
+
 def main():
     proc = start_streamlit()
-    for target in (worker, pinger, fx_capturer):
+    for target in (worker, pinger, fx_capturer, telegram_bot):
         threading.Thread(target=target, daemon=True).start()
 
     def stop(*_):

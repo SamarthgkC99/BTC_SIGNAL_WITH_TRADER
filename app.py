@@ -1334,7 +1334,9 @@ with tab_set:
                 read_key.clear()
                 st.success("Saved." + (" A test message was sent — check Telegram." if tg_sent
                                        else " Telegram messages are now off."))
-        st.caption("When Telegram is set, Telegram is used and the ntfy topic below is ignored.")
+        st.caption("When Telegram is set, Telegram is used and the ntfy topic below is ignored. "
+                   "Any message you send to the bot gets a status reply. The app stays awake to answer "
+                   "and to send a message when a new signal is picked.")
         st.markdown("**ntfy (old option)**")
         st.caption("Install the free app **ntfy** on your phone (Play Store or App Store). In the app, "
                    "tap **+** and type a topic name that only you know. Type the same name here and save. "
