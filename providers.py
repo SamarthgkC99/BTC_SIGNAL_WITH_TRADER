@@ -254,6 +254,29 @@ def notify_send(topic: str, title: str, message: str, priority: int = 3, tags=No
     return topic
 
 
+def telegram_send(token: str, chat_id: str, title: str, message: str):
+    """Send one Telegram message to `chat_id`. Raises when it does not go out."""
+    token = str(token or "").strip()
+    chat_id = str(chat_id or "").strip()
+    if not token or not chat_id:
+        raise ValueError("Telegram token and chat ID are both needed")
+    if not re.match(r"^[A-Za-z0-9:_-]{20,}$", token):
+        raise ValueError("the Telegram bot token does not look right")
+    if not re.match(r"^-?\d+$", chat_id):
+        raise ValueError("the Telegram chat ID must be a number (it can start with -)")
+    r = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                      json={"chat_id": chat_id, "text": f"{title}\n\n{message}",
+                            "disable_web_page_preview": True}, timeout=15)
+    try:
+        data = r.json()
+    except Exception:                                  # noqa: BLE001
+        data = {}
+    if r.status_code >= 300 or not data.get("ok"):
+        desc = data.get("description") or r.text[:120]
+        raise RuntimeError(f"Telegram replied {r.status_code}: {desc}")
+    return chat_id
+
+
 def contract_size(source: str) -> float:
     """BTC per lot for a candle source that trades fixed contracts, else 0 (USD-notional sizing)."""
     for name, size in CONTRACT_SIZE.items():

@@ -1299,6 +1299,43 @@ with tab_set:
                    "'ip not whitelisted'. No money moves. Add the new address in Delta, then trade again.")
 
     with st.expander("📱 Phone message when a trade opens or closes (free)"):
+        st.markdown("**Telegram (recommended)** — free, and no shared daily limit.")
+        st.caption(f"Telegram saved now: **{'yes' if (S.get('notify_telegram_token') and S.get('notify_telegram_chat')) else 'not set'}**"
+                   + (f" · chat ID {S.get('notify_telegram_chat')}" if S.get('notify_telegram_chat') else ""))
+        with st.form("telegram_form"):
+            tg_tok_new = st.text_input("Telegram bot token", value=str(S.get("notify_telegram_token") or ""),
+                                       type="password", placeholder="123456789:AA...")
+            tg_chat_new = st.text_input("Telegram chat ID", value=str(S.get("notify_telegram_chat") or ""),
+                                        placeholder="123456789")
+            save_tg = st.form_submit_button("Save Telegram and send a test")
+        if save_tg:
+            tok_clean = str(tg_tok_new or "").strip()
+            chat_clean = str(tg_chat_new or "").strip()
+            tg_error = None
+            tg_sent = False
+            if bool(tok_clean) != bool(chat_clean):
+                tg_error = "Fill both the bot token and the chat ID, or leave both empty to turn Telegram off."
+            elif tok_clean and chat_clean:
+                try:
+                    providers.telegram_send(tok_clean, chat_clean, "Test from your trader",
+                                            "If you see this, phone messages work. You get one when a trade "
+                                            "opens, one at the 1:1 target, and one when it closes.")
+                    tg_sent = True
+                except Exception as exc:                        # noqa: BLE001
+                    tg_error = f"{type(exc).__name__}: {exc}"
+            if tg_error and (not tok_clean or not chat_clean or not tg_sent):
+                st.error("Not saved. The test message did not go out: " + tg_error +
+                         ". Check the token, the chat ID, and that you sent /start to your bot in Telegram.")
+            else:
+                current = engine.merge_settings(STORE.read("settings"))
+                current["notify_telegram_token"] = tok_clean
+                current["notify_telegram_chat"] = chat_clean
+                STORE.write("settings", current)
+                read_key.clear()
+                st.success("Saved." + (" A test message was sent — check Telegram." if tg_sent
+                                       else " Telegram messages are now off."))
+        st.caption("When Telegram is set, Telegram is used and the ntfy topic below is ignored.")
+        st.markdown("**ntfy (old option)**")
         st.caption("Install the free app **ntfy** on your phone (Play Store or App Store). In the app, "
                    "tap **+** and type a topic name that only you know. Type the same name here and save. "
                    "Then you get one message on your phone when a trade opens and one when it closes. "

@@ -73,6 +73,8 @@ DEFAULT_SETTINGS = dict(
     force_session_start=None,         # ISO UTC: when the running Force trading hours session started
         force_session_end=None,                 # ISO UTC: when it ends, its open trades are closed at the market
     notify_topic="",                        # ntfy.sh topic: one phone message per trade open and close
+    notify_telegram_token="",               # Telegram bot token (used instead of ntfy when both are set)
+    notify_telegram_chat="",                # Telegram chat ID that receives the messages
 )
 
 
@@ -921,7 +923,15 @@ def notify_changes(s, prior, state):
     saved. A failed message is logged and never breaks the trading cycle.
     """
     topic = str((s or {}).get("notify_topic") or "").strip()
-    if not topic:
+    tg_token = str((s or {}).get("notify_telegram_token") or "").strip()
+    tg_chat = str((s or {}).get("notify_telegram_chat") or "").strip()
+    if tg_token and tg_chat:
+        def send(title, body, priority=3, tags=None):
+            return providers.telegram_send(tg_token, tg_chat, title, body)
+    elif topic:
+        def send(title, body, priority=3, tags=None):
+            return providers.notify_send(topic, title, body, priority=priority, tags=tags)
+    else:
         return 0
     rate = float((s or {}).get("usd_inr") or 0) or float(state.get("last_quote") or 0) or 0.0
     sent = 0
@@ -943,7 +953,7 @@ def notify_changes(s, prior, state):
                         f"The rest ({100 - pct_close:g}%) runs to ${float(t.get('target_price') or 0):,.2f} "
                         f"with the stop moved to the entry ${float(t.get('entry_price') or 0):,.2f}.\n"
                         f"On Delta: close {pct_close:g}% of the position.")
-                providers.notify_send(topic, f"{side} 1:1 hit: close {pct_close:g}% now", body,
+                send(f"{side} 1:1 hit: close {pct_close:g}% now", body,
                                       priority=5, tags=["moneybag"])
             elif t.get("status") == "OPEN":
                 lots = int(t.get("lots") or 1)
@@ -957,7 +967,7 @@ def notify_changes(s, prior, state):
                            f" ({float(t.get('tp_rr') or 1):g}:1)\n" if stop_px and target_px else "")
                         + f"Place this in Delta: {side}, {lots} lot.\n"
                         "It closes at 11:00 pm IST, at the stop, at the target, or on the opposite signal.")
-                providers.notify_send(topic, f"{side} now: {lots} lot at ${entry:,.0f}", body,
+                send(f"{side} now: {lots} lot at ${entry:,.0f}", body,
                                       priority=5, tags=["rotating_light"])
             elif t.get("status") == "CLOSED" and was == "OPEN":
                 net = float(t.get("pnl_usd") or 0)
@@ -967,7 +977,7 @@ def notify_changes(s, prior, state):
                         f"Net after fees: {money}" + (f" (${net:+,.2f})" if rate else "")
                         + (" · includes the part booked at 1:1" if t.get("partial_done") else "") + "\n"
                         "Close the position in Delta if you still hold it.")
-                providers.notify_send(topic, f"{side} closed: {money}", body,
+                send(f"{side} closed: {money}", body,
                                       priority=4, tags=["white_check_mark"])
             else:
                 continue
