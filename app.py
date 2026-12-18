@@ -1398,12 +1398,12 @@ def latest_signal_fragment():
         with st.container(border=True):
             st.info("No signal right now (data not loaded).")
         return
-    sig_ls = ev_ls[ev_ls["signal_side"] != 0] if not ev_ls.empty else ev_ls
-    if sig_ls.empty:
+    # Same pick as the trader: newest signal whose level was made today (IST), bare touches dropped.
+    ls, why_ls = engine.pick_force_event(ev_ls, pd.Timestamp.now(tz=IST).date())
+    if ls is None:
         with st.container(border=True):
-            st.info("No signal.")
+            st.info(f"No trade signal today: {why_ls}. A signal from an earlier day is not traded.")
         return
-    ls = sig_ls.sort_values("event_time").iloc[-1]
     side_txt = SIDE_LABEL.get(engine.side_for_event(ls)) or "none"
     iv_ls = pd.Timedelta(minutes=INTERVAL_MIN[interval])
     closed_at = pd.Timestamp(ls["event_close_time"]) if "event_close_time" in ls else pd.Timestamp(ls["event_time"]) + iv_ls
