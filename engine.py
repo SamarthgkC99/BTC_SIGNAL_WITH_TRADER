@@ -931,6 +931,15 @@ def _notifier(s):
     return None
 
 
+def _usd_inr(s):
+    """USD -> INR rate from the saved settings, or 0 when it is missing or not a number."""
+    try:
+        rate = float((s or {}).get("usd_inr") or 0)
+    except (TypeError, ValueError):
+        rate = 0.0
+    return rate if rate > 0 else 0.0
+
+
 def _fmt_ist(ts):
     return pd.Timestamp(ts).tz_convert(signals.IST).strftime("%d %b %H:%M IST") if ts else "-"
 
@@ -959,7 +968,7 @@ def signal_message(state, s, info):
                   f"Stop: ${float(trade.get('stop_price') or 0):,.2f} - Target: ${float(trade.get('target_price') or 0):,.2f}",
                   "Place this in Delta now."]
     else:
-        rate = float(s.get("usd_inr") or 0) or float(state.get("last_quote") or 0) or 0.0
+        rate = _usd_inr(s)
         net = float(trade.get("pnl_usd") or 0)
         money = f"₹{net * rate:+,.0f}" if rate else f"${net:+,.2f}"
         lines.append(f"Trader: closed at ${float(trade.get('exit_price') or 0):,.2f}, net {money}")
@@ -969,7 +978,7 @@ def signal_message(state, s, info):
 def status_text(s, state):
     """Plain-text status for a Telegram reply. Easy to read on a phone."""
     now = pd.Timestamp.now(tz=signals.IST)
-    rate = float(s.get("usd_inr") or 0) or float(state.get("last_quote") or 0) or 0.0
+    rate = _usd_inr(s)
     out = ["BTC TRADER STATUS", now.strftime("%d %b %Y, %H:%M IST"), "", "LATEST SIGNAL (today)"]
     sig = state.get("last_signal")
     if not sig:
@@ -1020,7 +1029,7 @@ def notify_changes(s, prior, state):
     send = _notifier(s)
     if send is None:
         return 0
-    rate = float((s or {}).get("usd_inr") or 0) or float(state.get("last_quote") or 0) or 0.0
+    rate = _usd_inr(s)
     sent = 0
     for t in state.get("trades", []):
         was = prior.get(t.get("uid") or t["id"])
