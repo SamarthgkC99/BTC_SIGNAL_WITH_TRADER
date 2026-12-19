@@ -6,6 +6,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 
+import delta
 import engine
 import providers
 import signals
@@ -714,6 +715,11 @@ def pnl_fragment():
             n = engine.close_lane_trades(fresh, lane, float(price), pd.Timestamp.now(tz="UTC").isoformat(), "STOPPED")
             if n:
                 STORE.write("state", fresh)
+                try:
+                    delta.sync(STORE, S)                # close the same position on Delta when it is switched on
+                except Exception as exc:            # noqa: BLE001
+                    print(f"[delta] {type(exc).__name__}: {exc}", flush=True)
+                read_key.clear()
             return n
 
         def lane_set(lane, status):
@@ -837,6 +843,10 @@ def pnl_fragment():
                     engine.notify_changes(S, prior, fresh)    # phone message with entry, stop and target
                 except Exception as exc:                      # noqa: BLE001
                     print(f"[notify] {type(exc).__name__}: {exc}", flush=True)
+                try:
+                    delta.sync(STORE, S)                      # place the same order on Delta when switched on
+                except Exception as exc:                      # noqa: BLE001
+                    print(f"[delta] {type(exc).__name__}: {exc}", flush=True)
                 ago = int((closed["open_time"].iloc[-1] - last["event_time"]) / pd.Timedelta(minutes=INTERVAL_MIN[interval]))
                 _kind = last["pattern"].replace(" (candidate)", "") + " signal"
                 msg = (f"Placed {item['mode']} {SIDE_LABEL[side]} at {live_price:,.2f} following today's "
@@ -915,6 +925,10 @@ def pnl_fragment():
                 n = engine.close_force_trades(fresh, float(price), pd.Timestamp.now(tz="UTC").isoformat())
                 if n:
                     STORE.write("state", fresh)
+                    try:
+                        delta.sync(STORE, S)            # close the same position on Delta when switched on
+                    except Exception as exc:        # noqa: BLE001
+                        print(f"[delta] {type(exc).__name__}: {exc}", flush=True)
                     read_key.clear()
                     state = fresh
                 note_txt += f" Closed {n} open trade(s) at the market." if n else ""
@@ -1301,6 +1315,93 @@ with tab_set:
                 st.code("\n".join(ip_errors), language=None)
         st.caption("If the address changes after you create the key, Delta rejects the order with "
                    "'ip not whitelisted'. No money moves. Add the new address in Delta, then trade again.")
+
+    st.markdown("---")
+    st.subheader("🔌 Delta Exchange orders (demo or live)")
+    _dk_now, _ds_now, _denv_now = delta._creds(S)
+    _denv_txt = delta.ENV_LABEL[_denv_now]
+    st.caption("Voroa can place the orders on Delta by itself: the entry, the stop, the target, the 75% close "
+               "at 1:1 and the stop move to the fee-safe price. It uses this server's internet address (see the "
+               "internet address box above). Start with Demo (fake money). Keep the master switch OFF while "
+               "you test the connection.")
+    if _dk_now and _ds_now:
+        st.success(f"Key saved: yes · account: {_denv_txt} · master switch: "
+                   f"{'ON' if S.get('delta_enabled') else 'OFF'}")
+    else:
+        st.info("No Delta key saved yet. Paste the demo API key and secret below.")
+    with st.form("delta_form"):
+        dk_new = st.text_input("Delta API key", type="password",
+                               placeholder="saved — leave empty to keep it" if _dk_now else "paste the API key")
+        ds_new = st.text_input("Delta API secret", type="password",
+                               placeholder="saved — leave empty to keep it" if _ds_now else "paste the API secret")
+        d_env_pick = st.selectbox("Delta account for this key", ["Demo (fake money)", "LIVE (real money)"],
+                                  index=1 if _denv_now == "live" else 0)
+        d_on = st.checkbox("Master switch: let Voroa send the orders to Delta by itself for new trades "
+                           "(start with Demo)", value=bool(S.get("delta_enabled")))
+        save_delta = st.form_submit_button("Save Delta settings")
+    if save_delta:
+        try:
+            cur = engine.merge_settings(STORE.read("settings"))
+            cur_key = dk_new.strip() or str(cur.get("delta_api_key") or "").strip()
+            cur_sec = ds_new.strip() or str(cur.get("delta_api_secret") or "").strip()
+            if not (cur_key and cur_sec):
+                st.error("Enter both the Delta API key and the API secret, then save.")
+            else:
+                cur["delta_api_key"] = cur_key
+                cur["delta_api_secret"] = cur_sec
+                cur["delta_env"] = "live" if d_env_pick.startswith("LIVE") else "demo"
+                if d_on and not cur.get("delta_enabled"):
+                    cur["delta_enabled_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+                cur["delta_enabled"] = bool(d_on)
+                STORE.write("settings", cur)
+                read_key.clear()
+                st.success("Delta settings saved. Master switch is " + ("ON." if d_on else "OFF."))
+                st.rerun()
+        except Exception as exc:                                # noqa: BLE001
+            st.error(f"Could not save the Delta settings: {type(exc).__name__}")
+    db1, db2 = st.columns(2)
+    if db1.button("Test Delta connection"):
+        try:
+            cur = engine.merge_settings(STORE.read("settings"))
+            st.success(delta.test_connection(cur))
+        except delta.DeltaError as exc:
+            st.error(str(exc))
+        except Exception as exc:                                # noqa: BLE001
+            st.error(f"Delta test failed: {type(exc).__name__}: {exc}")
+    if db2.button("Remove the saved Delta key"):
+        try:
+            cur = engine.merge_settings(STORE.read("settings"))
+            cur["delta_api_key"] = ""
+            cur["delta_api_secret"] = ""
+            cur["delta_enabled"] = False
+            STORE.write("settings", cur)
+            read_key.clear()
+            st.warning("The Delta key was removed and the master switch is OFF. Orders already open on Delta "
+                       "are not touched by this.")
+            st.rerun()
+        except Exception as exc:                                # noqa: BLE001
+            st.error(f"Could not save: {type(exc).__name__}")
+    _dstat = state.get("delta_status") or {}
+    if _dstat:
+        try:
+            _dwhen = pd.Timestamp(_dstat.get("at")).tz_convert(IST).strftime("%d %b %Y %H:%M IST")
+        except Exception:                                       # noqa: BLE001
+            _dwhen = str(_dstat.get("at") or "-")
+        st.caption(f"Last Delta pass ({_dwhen}): {_dstat.get('text') or '-'}")
+    _d_notes = []
+    for _t in state.get("trades", []):
+        _dd = _t.get("delta") or {}
+        if isinstance(_dd, dict) and (_dd.get("error") or _dd.get("close_error")) and _t.get("status") == "OPEN":
+            _d_notes.append(f"Trade #{_t.get('id')}: {_dd.get('error') or _dd.get('close_error')}")
+    for _note in _d_notes[-3:]:
+        st.warning(_note)
+    st.caption("Orders are sent only for trades opened AFTER the master switch is turned on. Each Delta trade "
+               "gets a market entry, a reduce-only stop and a reduce-only target. At the 1:1 target the 75% "
+               "part is closed on Delta and the stop of the rest moves to the fee-safe break-even price. "
+               "Delta lots are whole contracts (1 lot = 0.001 BTC), so with 1 lot nothing is closed at 1:1: "
+               "the stop of the whole lot moves to break-even instead. With 4 lots, 3 are closed and 1 runs. "
+               "If a stop cannot be placed after the entry fills, Voroa closes the position at once and "
+               "sends you a phone message.")
 
     with st.expander("📱 Phone message when a trade opens or closes (free)"):
         st.markdown("**Telegram (recommended)** — free, and no shared daily limit.")

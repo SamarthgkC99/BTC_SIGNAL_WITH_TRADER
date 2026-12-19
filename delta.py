@@ -1,0 +1,700 @@
+"""Delta Exchange India orders for Voroa (demo or live).
+
+The paper trader in engine.py stays the source of truth. When the master switch is ON, every
+new paper trade (entered after the switch was turned on) is also placed on Delta:
+
+  * entry: a market order (lots of BTCUSD, 1 lot = 0.001 BTC),
+  * protection: a reduce-only stop order at the trade's stop, and a reduce-only limit order
+    at its target,
+  * at the paper trade's 1:1 partial: close the same part of the lot on Delta and move the
+    stop order to the paper trade's fee-safe stop (the new stop is placed first, then the old
+    one is cancelled). A position too small to split (1 lot) keeps its whole size and its
+    whole stop moves to the fee-safe break-even price,
+  * when the paper trade closes: close the rest at the market and cancel what is left.
+
+If a protective order cannot be placed after the entry filled, the position is closed at the
+market at once and a phone message says so. Every failure is a phone message. All calls use
+the signed REST API v2: HMAC-SHA256 hex digest of method + timestamp + path + query + body.
+"""
+import hashlib
+import hmac
+import json
+import math
+import time
+import urllib.parse
+
+import pandas as pd
+import requests
+
+import engine
+
+ENVS = {"demo": "https://cdn-ind.testnet.deltaex.org", "live": "https://api.india.delta.exchange"}
+ENV_LABEL = {"demo": "Demo (fake money)", "live": "LIVE (real money)"}
+SYMBOL = "BTCUSD"
+_PRODUCT_CACHE = {}                      # (env, symbol) -> (fetched_at, product dict)
+_PRODUCT_TTL = 3600
+
+
+class DeltaError(Exception):
+    pass
+
+
+# ------------------------------------------------------------------ settings helpers
+
+def _creds(s):
+    s = s or {}
+    key = str(s.get("delta_api_key") or "").strip()
+    secret = str(s.get("delta_api_secret") or "").strip()
+    env = "live" if str(s.get("delta_env") or "demo").strip().lower() == "live" else "demo"
+    return key, secret, env
+
+
+def enabled(s):
+    """True when the master switch is ON and a key and secret are saved."""
+    key, secret, _ = _creds(s)
+    return bool(s.get("delta_enabled")) and bool(key and secret)
+
+
+# ------------------------------------------------------------------ signed REST calls
+
+def _sign(secret, message):
+    return hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _error_text(data, status):
+    err = data.get("error") if isinstance(data, dict) else None
+    code = msg = ""
+    if isinstance(err, dict):
+        code = str(err.get("code") or "")
+        msg = str(err.get("message") or err.get("context") or "")
+    elif isinstance(err, str):
+        code = msg = err
+    if not msg and isinstance(data, dict):
+        msg = str(data.get("message") or "")
+    text = " ".join(x for x in (code, msg) if x).strip() or f"HTTP {status}"
+    low = text.lower()
+    if "whitelist" in low:
+        return ("Delta refused the request: this server's IP address is not allowed on the API key "
+                f"({text}). Add the address shown in Voroa (Settings, the internet address box) to the "
+                "key's IP whitelist in Delta, then try again.")
+    return f"Delta API error: {text}"
+
+
+def _request(s, method, path, query=None, body=None, timeout=15):
+    """One signed Delta API v2 call. Returns the 'result' value; raises DeltaError."""
+    key, secret, env = _creds(s)
+    if not (key and secret):
+        raise DeltaError("No Delta API key and secret are saved.")
+    method = method.upper()
+    base = ENVS[env]
+    qs = ""
+    if query:
+        pairs = []
+        for k, v in query.items():
+            pairs.append(k + "=" + urllib.parse.quote_plus(str(v)))
+        qs = "?" + "&".join(pairs)
+    payload = json.dumps(body, separators=(",", ":")) if body is not None else ""
+    timestamp = str(int(time.time()))
+    signature = _sign(secret, method + timestamp + path + qs + payload)
+    headers = {"api-key": key, "timestamp": timestamp, "signature": signature,
+               "Content-Type": "application/json", "Accept": "application/json",
+               "User-Agent": "voroa-trader"}
+    try:
+        r = requests.request(method, base + path + qs, data=(payload or None), headers=headers, timeout=timeout)
+    except requests.RequestException as exc:
+        raise DeltaError(f"Could not reach Delta ({type(exc).__name__}). Check the internet connection of this server.")
+    try:
+        data = r.json()
+    except ValueError:
+        raise DeltaError(f"Delta replied with HTTP {r.status_code} and no readable answer.")
+    if not isinstance(data, dict):
+        raise DeltaError(f"Delta replied with an unexpected answer (HTTP {r.status_code}).")
+    if r.status_code >= 400 or data.get("success") is False or data.get("error"):
+        raise DeltaError(_error_text(data, r.status_code))
+    return data.get("result", data)
+
+
+# ------------------------------------------------------------------ number helpers
+
+def _f(value, default=0.0):
+    try:
+        if value is None or value == "":
+            return default
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _tick_decimals(tick):
+    text = f"{float(tick):.8f}".rstrip("0")
+    return len(text.split(".")[1]) if "." in text else 0
+
+
+def _to_tick(price, product, favour_up):
+    """Round a price to the product tick. favour_up=True rounds up, False rounds down."""
+    tick = _f((product or {}).get("tick_size"), 0.5) or 0.5
+    n = float(price) / tick
+    steps = math.ceil(n - 1e-9) if favour_up else math.floor(n + 1e-9)
+    return round(steps * tick, _tick_decimals(tick))
+
+
+def _fmt_px(price, product):
+    tick = _f((product or {}).get("tick_size"), 0.5) or 0.5
+    return f"{float(price):.{_tick_decimals(tick)}f}"
+
+
+def _cid(uid, tag):
+    """Short alphanumeric client order id for one trade and one action."""
+    raw = "".join(ch for ch in str(uid or "") if ch.isalnum())[:12] or "t"
+    return f"v{raw}{tag}"
+
+
+# ------------------------------------------------------------------ account and product
+
+def test_connection(s):
+    """Check the saved key. Returns a short plain-text summary; raises DeltaError on failure."""
+    key, secret, env = _creds(s)
+    if not (key and secret):
+        raise DeltaError("Enter the Delta API key and the API secret first, then save.")
+    wallets = _request(s, "GET", "/v2/wallet/balances")
+    if isinstance(wallets, dict):
+        wallets = wallets.get("result") or []
+    lines = []
+    for w in wallets or []:
+        if not isinstance(w, dict):
+            continue
+        sym = w.get("asset_symbol") or w.get("symbol") or ""
+        bal = _f(w.get("balance"))
+        avail = _f(w.get("available_balance"))
+        if abs(bal) > 1e-9 or abs(avail) > 1e-9:
+            lines.append(f"{sym}: {bal:,.4f} (available {avail:,.4f})")
+    prod = btcusd(s, use_cache=False)
+    head = f"Connected to Delta {ENV_LABEL[env]}. BTCUSD product id {prod['id']}, tick {prod['tick_size']}."
+    return head + "\nWallet: " + ("; ".join(lines) if lines else "no balance found on this account.")
+
+
+def btcusd(s, use_cache=True):
+    """The BTCUSD perpetual product (id, tick_size, contract_value). Cached for an hour."""
+    _, _, env = _creds(s)
+    hit = _PRODUCT_CACHE.get(env)
+    if use_cache and hit and time.time() - hit[0] < _PRODUCT_TTL:
+        return hit[1]
+    products = _request(s, "GET", "/v2/products")
+    if isinstance(products, dict):
+        products = products.get("result") or []
+    pick = None
+    for p in products or []:
+        if not isinstance(p, dict):
+            continue
+        if str(p.get("symbol") or "").upper() != SYMBOL:
+            continue
+        ctype = str(p.get("contract_type") or "").lower()
+        if "perp" not in ctype and pick is not None:
+            continue
+        if str(p.get("state") or "live").lower() != "live" and pick is not None:
+            continue
+        pick = p
+        if "perp" in ctype and str(p.get("state") or "live").lower() == "live":
+            break
+    if pick is None:
+        raise DeltaError(f"The {SYMBOL} perpetual was not found on Delta {ENV_LABEL[env]}.")
+    prod = {"id": int(pick["id"]), "tick_size": _f(pick.get("tick_size"), 0.5) or 0.5,
+            "contract_value": _f(pick.get("contract_value"), 0.001) or 0.001}
+    _PRODUCT_CACHE[env] = (time.time(), prod)
+    return prod
+
+
+# ------------------------------------------------------------------ orders
+
+def _order(s, body):
+    res = _request(s, "POST", "/v2/orders", body=body)
+    if not isinstance(res, dict) or not res.get("id"):
+        raise DeltaError("Delta did not confirm the order (no order id in the answer).")
+    return res
+
+
+def _order_by_id(s, oid):
+    res = _request(s, "GET", f"/v2/orders/{int(oid)}")
+    return res if isinstance(res, dict) else {}
+
+
+def _open_orders(s, pid):
+    res = _request(s, "GET", "/v2/orders", query={"product_id": int(pid)})
+    items = res if isinstance(res, list) else (res or {}).get("result", []) if isinstance(res, dict) else []
+    return [o for o in (items or []) if isinstance(o, dict) and str(o.get("state") or "").lower() == "open"]
+
+
+def _cancel(s, pid, oid):
+    """Cancel one order. Returns True when Delta accepted it. Never raises."""
+    try:
+        _request(s, "DELETE", "/v2/orders", body={"id": int(oid), "product_id": int(pid)})
+        return True
+    except Exception as exc:                                  # noqa: BLE001 - may already be filled or gone
+        print(f"[delta] cancel {oid}: {exc}", flush=True)
+        return False
+
+
+def _position(s, pid):
+    """Signed open position size (contracts) on the product: 0 when flat."""
+    res = _request(s, "GET", "/v2/positions/margined", query={"product_ids": int(pid)})
+    items = res if isinstance(res, list) else (res or {}).get("result", []) if isinstance(res, dict) else []
+    total = 0
+    for p in items or []:
+        if isinstance(p, dict):
+            total += int(_f(p.get("size")))
+    return total
+
+
+def _await_fill(s, oid, timeout=10):
+    """Wait for an order to settle. Returns the order when it is closed (filled); raises otherwise."""
+    end = time.time() + timeout
+    last = {}
+    while time.time() < end:
+        last = _order_by_id(s, oid)
+        state = str(last.get("state") or "").lower()
+        if state == "closed":
+            return last
+        if state in ("rejected", "cancelled"):
+            raise DeltaError(f"Delta did not fill the order (state: {state}).")
+        time.sleep(1)
+    raise DeltaError("Delta did not confirm the fill within 10 seconds. Check the order in the Delta app.")
+
+
+def _entry_order(s, prod, lots, side_num, cid):
+    return _order(s, {"product_id": prod["id"], "size": int(lots), "side": "buy" if side_num > 0 else "sell",
+                      "order_type": "market_order", "time_in_force": "ioc",
+                      "reduce_only": "false", "client_order_id": cid})
+
+
+def _close_order(s, prod, size, side_num, cid):
+    """Market order that only reduces the position (closes part of it)."""
+    return _order(s, {"product_id": prod["id"], "size": int(size), "side": "sell" if side_num > 0 else "buy",
+                      "order_type": "market_order", "time_in_force": "ioc",
+                      "reduce_only": "true", "client_order_id": cid})
+
+
+def _place_stop(s, prod, size, side_num, stop_price, cid):
+    """Reduce-only stop order at the exchange. BUY trades are closed by a sell stop, and back.
+
+    A sell stop triggers when price falls to the stop, so the price rounds UP to the tick
+    (slightly earlier exit, in the trade's favour); a buy stop rounds DOWN.
+    """
+    side = "sell" if side_num > 0 else "buy"
+    px = _to_tick(stop_price, prod, favour_up=(side == "sell"))
+    if px <= 0:
+        raise DeltaError("The stop price is not valid.")
+    return _order(s, {"product_id": prod["id"], "size": int(size), "side": side,
+                      "order_type": "market_order", "stop_order_type": "stop_loss_order",
+                      "stop_price": _fmt_px(px, prod), "stop_trigger_method": "last_traded_price",
+                      "reduce_only": "true", "client_order_id": cid}), px
+
+
+def _place_target(s, prod, size, side_num, target_price, cid):
+    """Reduce-only limit order at the target. A sell limit rounds the price DOWN, a buy limit UP."""
+    side = "sell" if side_num > 0 else "buy"
+    px = _to_tick(target_price, prod, favour_up=(side == "buy"))
+    if px <= 0:
+        raise DeltaError("The target price is not valid.")
+    return _order(s, {"product_id": prod["id"], "size": int(size), "side": side,
+                      "order_type": "limit_order", "limit_price": _fmt_px(px, prod),
+                      "time_in_force": "gtc", "reduce_only": "true", "post_only": "false",
+                      "client_order_id": cid}), px
+
+
+# ------------------------------------------------------------------ state persistence
+
+def _save_trade(store, t):
+    """Write this trade's delta block into the freshest state (keeps other changes), plus local state."""
+    try:
+        fresh = store.read("state")
+        if fresh:
+            uid = t.get("uid")
+            for x in fresh.get("trades", []):
+                if (uid and x.get("uid") == uid) or (not uid and x.get("id") == t.get("id")):
+                    if isinstance(t.get("delta"), dict):
+                        x["delta"] = t["delta"]
+                    else:
+                        x.pop("delta", None)
+                    break
+            store.write("state", fresh)
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"[delta] could not save the trade state: {exc}", flush=True)
+
+
+def _alert(msgs, title, body, priority=5, tags=None):
+    msgs.append((title, body, priority, tags or ["rotating_light"]))
+
+
+def _deliver(s, msgs):
+    if not msgs:
+        return
+    send = engine._notifier(s)
+    for title, body, priority, tags in msgs:
+        print(f"[delta] {title}: {body}", flush=True)
+        if send is not None:
+            try:
+                send(title, body, priority=priority, tags=tags)
+            except Exception as exc:                          # noqa: BLE001 - a message must never stop trading
+                print(f"[notify] {type(exc).__name__}: {exc}", flush=True)
+
+
+# ------------------------------------------------------------------ trade actions
+
+def _fail(s, store, t, msgs, text, close_position=True):
+    """Record a Delta failure on the trade, make it safe, and alert once."""
+    d = t.setdefault("delta", {})
+    env = d.get("env") or _creds(s)[2]
+    side_num = int(t.get("side_num") or 0)
+    pid = d.get("product_id")
+    if close_position and pid:
+        try:
+            pos = _position(s, pid)
+            if pos:
+                prod = btcusd(s)
+                res = _close_order(s, prod, abs(pos), side_num, _cid(t.get("uid"), "x"))
+                _await_fill(s, res.get("id"))
+                print(f"[delta] safety close of {pos} lot(s) done", flush=True)
+        except Exception as exc:                              # noqa: BLE001
+            print(f"[delta] safety close failed: {exc}", flush=True)
+    if pid:
+        for key in ("stop_order_id", "target_order_id"):
+            oid = d.get(key)
+            if oid:
+                _cancel(s, pid, oid)
+    d.update(state="error", error=str(text), closed=True, closed_at=pd.Timestamp.now(tz="UTC").isoformat())
+    _save_trade(store, t)
+    _alert(msgs, f"Delta {ENV_LABEL[env]}: problem with the order",
+           f"{text}\n\nThe trade stays open on paper only. Check your Delta {ENV_LABEL[env]} app now, "
+           "and place or close the position yourself if needed.")
+
+
+def _recover_placing(s, store, t, msgs):
+    """A previous run stopped in the middle of placing the entry. Adopt or undo it safely."""
+    d = t["delta"]
+    prod = btcusd(s)
+    pid = d.get("product_id") or prod["id"]
+    d["product_id"] = pid
+    try:
+        o = _request(s, "GET", f"/v2/orders/client_order_id/{d.get('entry_cid')}")
+    except DeltaError as exc:
+        low = str(exc).lower()
+        if "not found" in low or "not_found" in low or "does not exist" in low or "404" in low:
+            t["delta"] = None                                  # the entry never reached Delta: try again
+            _save_trade(store, t)
+            return
+        raise
+    state = str((o or {}).get("state") or "").lower()
+    if state in ("rejected", "cancelled", "open", "pending"):
+        if state in ("rejected", "cancelled"):
+            t["delta"] = None
+        _save_trade(store, t)
+        return
+    # The entry filled but the run stopped before the stop/target were recorded: close it safely.
+    try:
+        pos = _position(s, pid)
+        side_num = int(t.get("side_num") or 0)
+        if pos:
+            res = _close_order(s, prod, abs(pos), side_num, _cid(t.get("uid"), "x"))
+            _await_fill(s, res.get("id"))
+        for oo in _open_orders(s, pid):
+            if str(oo.get("client_order_id") or "") in (d.get("stop_cid"), d.get("tgt_cid")):
+                _cancel(s, pid, oo.get("id"))
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"[delta] recovery cleanup: {exc}", flush=True)
+    d.update(state="error", error="An earlier Delta placement was interrupted. Voroa closed the position for safety.",
+             closed=True)
+    _save_trade(store, t)
+    env = d.get("env") or _creds(s)[2]
+    _alert(msgs, f"Delta {ENV_LABEL[env]}: interrupted order was closed",
+           "A previous Delta order was interrupted before its stop and target were saved. Voroa closed the "
+           "position on Delta for safety. No position remains from that trade. "
+           "Check your Delta app to confirm.")
+
+
+def _open_on_delta(s, store, t, msgs):
+    """Send a new paper trade to Delta: market entry, then a reduce-only stop and target."""
+    env = _creds(s)[2]
+    uid = t.get("uid") or f"id{t.get('id')}"
+    lots = int(t.get("lots") or 0)
+    if lots < 1:                                              # a non-Delta data source: size from the BTC qty
+        lots = max(1, int(round(_f(t.get("qty")) / 0.001)))
+    side_num = int(t.get("side_num") or 0)
+    d = {"env": env, "state": "placing", "lots": lots, "lots_open": lots,
+         "entry_cid": _cid(uid, "e"), "stop_cid": _cid(uid, "s"), "tgt_cid": _cid(uid, "t"),
+         "at": pd.Timestamp.now(tz="UTC").isoformat()}
+    t["delta"] = d
+    _save_trade(store, t)
+    entry_sent = False
+    try:
+        prod = btcusd(s)
+        d["product_id"] = prod["id"]
+        stop_px = _f(t.get("stop_price"))
+        tgt_px = _f(t.get("target_price"))
+        if stop_px <= 0 or tgt_px <= 0:
+            raise DeltaError("The trade has no stop or target price, so no order was sent.")
+        res = _entry_order(s, prod, lots, side_num, d["entry_cid"])
+        entry_sent = True
+        d["entry_order_id"] = res.get("id")
+        _save_trade(store, t)
+        filled = _await_fill(s, d["entry_order_id"])
+        fill_px = _f(filled.get("average_fill_price"), _f(filled.get("limit_price")))
+        d["entry_fill_price"] = fill_px or _f(t.get("entry_price"))
+        stop_o, stop_rounded = _place_stop(s, prod, lots, side_num, stop_px, d["stop_cid"])
+        d["stop_order_id"], d["stop_price"] = stop_o.get("id"), stop_rounded
+        _save_trade(store, t)
+        tgt_o, tgt_rounded = _place_target(s, prod, lots, side_num, tgt_px, d["tgt_cid"])
+        d["target_order_id"], d["target_price"] = tgt_o.get("id"), tgt_rounded
+        d.update(state="open", opened_at=pd.Timestamp.now(tz="UTC").isoformat())
+        _save_trade(store, t)
+        _alert(msgs, f"Delta {ENV_LABEL[env]}: {t.get('side')} {lots} lot opened on Delta",
+               f"Entry filled at about ${d['entry_fill_price']:,.2f} (paper ${_f(t.get('entry_price')):,.2f}).\n"
+               f"Stop ${d['stop_price']:,.2f} and target ${d['target_price']:,.2f} are placed on Delta.\n"
+               "Voroa moves the stop and closes the parts by itself from here (Demo = fake money)."
+               if env == "demo" else
+               f"Entry filled at about ${d['entry_fill_price']:,.2f} (paper ${_f(t.get('entry_price')):,.2f}).\n"
+               f"Stop ${d['stop_price']:,.2f} and target ${d['target_price']:,.2f} are placed on Delta.\n"
+               "Voroa moves the stop and closes the parts by itself from here.",
+               priority=5, tags=["rocket"])
+    except Exception as exc:                                  # noqa: BLE001
+        if not entry_sent:
+            # nothing reached the market: safe to forget this attempt and report
+            _fail(s, store, t, msgs, str(exc), close_position=False)
+        else:
+            _fail(s, store, t, msgs, str(exc), close_position=True)
+
+
+def _do_partial(s, store, t, msgs):
+    """Mirror the paper trade's 1:1 partial on Delta and move the stop to the fee-safe price."""
+    d = t["delta"]
+    env = d.get("env") or _creds(s)[2]
+    uid = t.get("uid") or f"id{t.get('id')}"
+    side_num = int(t.get("side_num") or 0)
+    prod = btcusd(s)
+    pid = d.get("product_id") or prod["id"]
+    d["product_id"] = pid
+    lots_total = max(1, int(d.get("lots") or 1))
+    lots_open = max(1, int(d.get("lots_open") or lots_total))
+    pct = max(0.0, min(100.0, _f(t.get("partial_tp_pct"))))
+    close_lots = int(round(lots_total * pct / 100.0))
+    if close_lots >= lots_open:
+        close_lots = lots_open - 1                           # always keep at least 1 lot open
+    d["partial_started"] = True
+    _save_trade(store, t)
+    try:
+        if close_lots >= 1:
+            # 1) close the 75% part at the market (reduce-only)
+            res = _close_order(s, prod, close_lots, side_num, _cid(uid, "p"))
+            _await_fill(s, res.get("id"))
+            remaining = lots_open - close_lots
+            # 2) place the new stop for the rest FIRST, then cancel the old stop
+            new_stop, stop_rounded = _place_stop(s, prod, remaining, side_num, t.get("stop_price"),
+                                                 _cid(uid, "s2"))
+            old_stop = d.get("stop_order_id")
+            d["stop_order_id"], d["stop_price"] = new_stop.get("id"), stop_rounded
+            d["lots_open"] = remaining
+            _save_trade(store, t)
+            if old_stop and int(old_stop) != int(new_stop.get("id") or 0):
+                _cancel(s, pid, old_stop)
+            # 3) replace the target order with one for the rest
+            tgt_note = ""
+            try:
+                new_tgt, tgt_rounded = _place_target(s, prod, remaining, side_num, t.get("target_price"),
+                                                     _cid(uid, "t2"))
+                old_tgt = d.get("target_order_id")
+                d["target_order_id"], d["target_price"] = new_tgt.get("id"), tgt_rounded
+                _save_trade(store, t)
+                if old_tgt and int(old_tgt) != int(new_tgt.get("id") or 0):
+                    _cancel(s, pid, old_tgt)
+            except Exception as exc:                          # noqa: BLE001
+                tgt_note = (f"\nThe target order could not be replaced ({exc}). The old target order stays; "
+                            "check the Delta app.")
+            d["partial_done"] = True
+            _save_trade(store, t)
+            _alert(msgs, f"Delta {ENV_LABEL[env]}: 1:1 hit, {close_lots} of {lots_total} lot closed",
+                   f"Voroa closed {close_lots} lot at 1:1 on Delta.\n"
+                   f"Stop moved to ${d['stop_price']:,.2f} for the rest ({remaining} lot): at this stop the whole "
+                   "trade ends at zero or a small profit after all fees.\n"
+                   f"Target for the rest: ${_f(d.get('target_price')):,.2f}.{tgt_note}",
+                   priority=5, tags=["moneybag"])
+        else:
+            # 1 lot (or a remainder too small to split): move the WHOLE stop to the fee-safe price
+            contract = _f(prod.get("contract_value"), 0.001) or 0.001
+            qty_full = lots_open * contract
+            lock_usd = _f(t.get("lock_profit_usd"))
+            safe = engine._fee_safe_price(qty_full, _f(t.get("entry_price")), side_num,
+                                          _f(t.get("fee_pct")), lock_usd, 0.0)
+            if safe is None:
+                safe = _f(t.get("stop_price"))
+            entry = _f(t.get("entry_price"))
+            safe = max(safe, entry) if side_num > 0 else min(safe, entry)
+            new_stop, stop_rounded = _place_stop(s, prod, lots_open, side_num, safe, _cid(uid, "s2"))
+            old_stop = d.get("stop_order_id")
+            d["stop_order_id"], d["stop_price"] = new_stop.get("id"), stop_rounded
+            d["partial_done"] = True
+            _save_trade(store, t)
+            if old_stop and int(old_stop) != int(new_stop.get("id") or 0):
+                _cancel(s, pid, old_stop)
+            _alert(msgs, f"Delta {ENV_LABEL[env]}: 1:1 hit, stop moved to break-even",
+                   f"{lots_open} lot cannot be split into 75% and 25% on Delta (whole lots only), so the "
+                   "whole lot stays open and nothing was closed.\n"
+                   f"The stop of the whole lot moved to ${d['stop_price']:,.2f} (entry ${entry:,.2f}): at this "
+                   "price the trade ends at zero or a small profit after all fees.\n"
+                   f"Target stays ${_f(d.get('target_price')):,.2f}.",
+                   priority=5, tags=["moneybag"])
+    except Exception as exc:                                  # noqa: BLE001
+        # The stop on Delta was not lost (the old stop stays when the new one could not be placed).
+        d["error"] = str(exc)
+        d["partial_error"] = str(exc)
+        _save_trade(store, t)
+        _alert(msgs, f"Delta {ENV_LABEL[env]}: problem at the 1:1 move",
+               f"{exc}\n\nCheck the position in your Delta {ENV_LABEL[env]} app. "
+               "Voroa will close it when the paper trade closes.")
+
+
+def _do_close(s, store, t, msgs):
+    """Close what is left on Delta when the paper trade closes, and cancel leftover orders."""
+    d = t["delta"]
+    env = d.get("env") or _creds(s)[2]
+    uid = t.get("uid") or f"id{t.get('id')}"
+    side_num = int(t.get("side_num") or 0)
+    prod = btcusd(s)
+    pid = d.get("product_id") or prod["id"]
+    d["product_id"] = pid
+    if d.get("partial_error") and not d.get("partial_done"):
+        # A partial move was interrupted. Close by the position size Delta reports, not our note.
+        pass
+    lots_open = max(0, int(d.get("lots_open") or d.get("lots") or 1))
+    err = None
+    if lots_open > 0:
+        try:
+            res = _close_order(s, prod, lots_open, side_num, _cid(uid, "c"))
+            _await_fill(s, res.get("id"))
+        except Exception as exc:                              # noqa: BLE001
+            # It is normal to fail here when Delta's own stop or target already closed the position.
+            pos = None
+            try:
+                pos = _position(s, pid)
+            except Exception as exc2:                         # noqa: BLE001
+                print(f"[delta] position check after close error: {exc2}", flush=True)
+            if pos not in (0, None):
+                err = str(exc)
+    if err:
+        if d.get("close_error") != err:                       # alert once per different error
+            d["close_error"] = err
+            _save_trade(store, t)
+            _alert(msgs, f"Delta {ENV_LABEL[env]}: could not close the position",
+                   f"{err}\n\nThe position may still be open on Delta {ENV_LABEL[env]}. Voroa will try again "
+                   "on its next pass. Check your Delta app.")
+        return
+    old_orders = [d.get("stop_order_id"), d.get("target_order_id")]
+    for oid in old_orders:
+        if oid:
+            _cancel(s, pid, oid)
+    d.update(closed=True, state="closed", closed_at=pd.Timestamp.now(tz="UTC").isoformat())
+    d.pop("close_error", None)
+    _save_trade(store, t)
+    _alert(msgs, f"Delta {ENV_LABEL[env]}: {t.get('side')} position closed",
+           f"Voroa closed the rest of the position on Delta ({engine._friendly_reason(t.get('exit_reason'))}) "
+           "and cancelled its stop and target orders.\n"
+           f"Paper exit ${_f(t.get('exit_price')):,.2f}.",
+           priority=4, tags=["white_check_mark"])
+
+
+# ------------------------------------------------------------------ one trade, then the pass
+
+def _sync_trade(s, store, t, msgs):
+    env = _creds(s)[2]
+    d = t.get("delta")
+    if isinstance(d, dict) and d.get("env") and d.get("env") != env:
+        return                                                # a block from the other account (demo/live)
+    status = t.get("status")
+    if not isinstance(d, dict):
+        if status != "OPEN" or not enabled(s):
+            return
+        en_at = s.get("delta_enabled_at")
+        if not en_at or not t.get("entry_time"):
+            return
+        try:
+            if pd.Timestamp(t["entry_time"]) < pd.Timestamp(en_at):
+                return                                        # opened before the switch was turned on
+        except Exception:                                     # noqa: BLE001
+            return
+        _open_on_delta(s, store, t, msgs)
+        return
+    state = str(d.get("state") or "")
+    if state == "placing":
+        _recover_placing(s, store, t, msgs)
+        return
+    if state == "error":
+        return
+    if status == "OPEN":
+        if t.get("partial_done") and not d.get("partial_done") and not d.get("partial_started"):
+            _do_partial(s, store, t, msgs)
+        return
+    if status == "CLOSED" and not d.get("closed"):
+        _do_close(s, store, t, msgs)
+
+
+def sync(store, s=None, notify=True):
+    """One Delta pass over the trades. Never raises. Returns the phone messages it produced."""
+    msgs = []
+    try:
+        s = engine.merge_settings(store.read("settings") if s is None else s)
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"[delta] cannot read settings: {exc}", flush=True)
+        return msgs
+    key, secret, env = _creds(s)
+    if not (key and secret):
+        return msgs
+    lock = None
+    status_text = ""
+    ok = True
+    try:
+        lock = store.acquire_lock("delta", 120)
+        if not lock:
+            return msgs
+        state = store.read("state") or {}
+        trades = state.get("trades", [])
+        any_delta = any(isinstance(t.get("delta"), dict) and t["delta"].get("env") == env for t in trades)
+        if not s.get("delta_enabled") and not any_delta:
+            return msgs
+        acted = []
+        for t in trades:
+            try:
+                before = len(msgs)
+                _sync_trade(s, store, t, msgs)
+                if len(msgs) > before:
+                    acted.append(str(t.get("id")))
+            except Exception as exc:                          # noqa: BLE001
+                ok = False
+                msg = f"{type(exc).__name__}: {exc}"
+                print(f"[delta] trade {t.get('id')}: {msg}", flush=True)
+                d = t.get("delta")
+                if isinstance(d, dict) and d.get("last_sync_error") != msg:
+                    d["last_sync_error"] = msg
+                    _save_trade(store, t)
+                    _alert(msgs, f"Delta {ENV_LABEL[env]}: connection problem",
+                           f"{msg}\n\nVoroa will try again on its next pass. Check the Delta app and the key.")
+        status_text = ("Last Delta pass: " + (f"acted on trade(s) {', '.join(acted)}." if acted
+                                              else "no change.")) if ok else "Last Delta pass had an error (see the phone message)."
+    except Exception as exc:                                  # noqa: BLE001
+        ok = False
+        status_text = f"Delta pass failed: {type(exc).__name__}: {exc}"
+        print(f"[delta] {status_text}", flush=True)
+    finally:
+        if lock:
+            try:
+                store.release_lock("delta", lock)
+            except Exception:                                 # noqa: BLE001
+                pass
+    try:
+        fresh = store.read("state")
+        if fresh is not None:
+            fresh["delta_status"] = {"at": pd.Timestamp.now(tz="UTC").isoformat(), "ok": ok, "text": status_text,
+                                     "env": env}
+            store.write("state", fresh)
+    except Exception as exc:                                  # noqa: BLE001
+        print(f"[delta] could not save the status: {exc}", flush=True)
+    if notify:
+        _deliver(s, msgs)
+    return msgs

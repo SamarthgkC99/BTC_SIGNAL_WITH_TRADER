@@ -78,6 +78,11 @@ DEFAULT_SETTINGS = dict(
     notify_topic="",                        # ntfy.sh topic: one phone message per trade open and close
     notify_telegram_token="",               # Telegram bot token (used instead of ntfy when both are set)
     notify_telegram_chat="",                # Telegram chat ID that receives the messages
+    delta_api_key="",                       # Delta Exchange India API key (demo or live); saved settings only
+    delta_api_secret="",                    # Delta Exchange India API secret; never shown on the page
+    delta_env="demo",                       # "demo" (fake money) or "live" (real money)
+    delta_enabled=False,                    # master switch: send real orders to Delta for new trades
+    delta_enabled_at=None,                  # ISO UTC time the switch was turned on: older trades are not sent
 )
 
 
@@ -1091,6 +1096,9 @@ def notify_changes(s, prior, state):
     if send is None:
         return 0
     rate = _usd_inr(s)
+    delta_on = bool(s.get("delta_enabled")) and bool(str(s.get("delta_api_key") or "").strip()) \
+        and bool(str(s.get("delta_api_secret") or "").strip())
+    delta_label = "LIVE (real money)" if str(s.get("delta_env") or "demo") == "live" else "Demo (fake money)"
     sent = 0
     for t in state.get("trades", []):
         was = prior.get(t.get("uid") or t["id"])
@@ -1110,10 +1118,15 @@ def notify_changes(s, prior, state):
                         f"The rest ({100 - pct_close:g}%) runs to ${float(t.get('target_price') or 0):,.2f}.\n"
                         f"Stop moved to ${float(t.get('stop_price') or 0):,.2f} (entry ${float(t.get('entry_price') or 0):,.2f}): "
                         "at this stop the whole trade still ends at zero or a small profit after all fees.\n"
-                        f"On Delta: close {pct_close:g}% of the position and move the stop of the rest to "
-                        f"${float(t.get('stop_price') or 0):,.2f}.")
-                send(f"{side} 1:1 hit: close {pct_close:g}% now", body,
-                                      priority=5, tags=["moneybag"])
+                        + (f"Voroa does this on Delta {delta_label} by itself now.\n"
+                           f"If you also hold the trade by hand elsewhere: close {pct_close:g}% of the position "
+                           f"and move the stop of the rest to ${float(t.get('stop_price') or 0):,.2f}."
+                           if delta_on else
+                           f"On Delta: close {pct_close:g}% of the position and move the stop of the rest to "
+                           f"${float(t.get('stop_price') or 0):,.2f}."))
+                send(f"{side} 1:1 hit: " + (f"Voroa closes {pct_close:g}% and moves the stop" if delta_on
+                                             else f"close {pct_close:g}% now"),
+                     body, priority=5, tags=["moneybag"])
             elif t.get("status") == "OPEN":
                 lots = int(t.get("lots") or 1)
                 entry = float(t.get("entry_price") or 0)
@@ -1124,8 +1137,9 @@ def notify_changes(s, prior, state):
                         f"{lots} lot (0.001 BTC each)" + (f" · about ₹{rupees:,.0f}" if rupees else "") + "\n"
                         + (f"Stop ${float(stop_px):,.2f} · target ${float(target_px):,.2f}"
                            f" ({float(t.get('tp_rr') or 1):g}:1)\n" if stop_px and target_px else "")
-                        + f"Place this in Delta: {side}, {lots} lot.\n"
-                        "It closes at 11:00 pm IST, at the stop, at the target, or on the opposite signal.")
+                        + (f"Voroa sends this order to Delta {delta_label} now (entry, stop and target).\n"
+                           if delta_on else f"Place this in Delta: {side}, {lots} lot.\n")
+                        + "It closes at 11:00 pm IST, at the stop, at the target, or on the opposite signal.")
                 send(f"{side} now: {lots} lot at ${entry:,.0f}", body,
                                       priority=5, tags=["rotating_light"])
             elif t.get("status") == "CLOSED" and was == "OPEN":
@@ -1135,7 +1149,8 @@ def notify_changes(s, prior, state):
                 body = (f"Exit ${exit_px:,.2f} · {_friendly_reason(t.get('exit_reason'))}\n"
                         f"Net after fees: {money}" + (f" (${net:+,.2f})" if rate else "")
                         + (" · includes the part booked at 1:1" if t.get("partial_done") else "") + "\n"
-                        "Close the position in Delta if you still hold it.")
+                        + (f"Voroa closes (or has closed) the position on Delta {delta_label} by itself."
+                           if delta_on else "Close the position in Delta if you still hold it."))
                 send(f"{side} closed: {money}", body,
                                       priority=4, tags=["white_check_mark"])
             else:

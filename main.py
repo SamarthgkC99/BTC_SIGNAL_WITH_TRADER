@@ -17,6 +17,7 @@ import time
 import pandas as pd
 import requests
 
+import delta
 import engine
 import providers
 from signals import INTERVAL_MIN
@@ -78,6 +79,10 @@ def worker():
             except Exception:                                  # noqa: BLE001
                 pass
             ok = engine.run_cycle(STORE)
+            try:
+                delta.sync(STORE)                             # mirror the paper trades on Delta when switched on
+            except Exception as exc:                      # noqa: BLE001
+                print(f"[delta] {type(exc).__name__}: {exc}", flush=True)
             retries = 0 if ok else retries + 1
             if ok or retries >= 6:                                # give up on this candle after ~6 tries
                 last_done, retries = boundary, 0

@@ -9,13 +9,16 @@ Secrets are never logged or returned to the page.
 """
 import json
 import os
+import threading
 import time
+import uuid
 
 import requests
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 CREDS_FILE = os.path.join(DATA_DIR, "creds.json")
 PREFIX = "btc:"
+_LOCAL_LOCK = threading.Lock()
 
 
 def _norm_url(url: str) -> str:
@@ -117,6 +120,24 @@ class Store:
         if items:
             self.write(key, [])
         return items
+
+    def acquire_lock(self, name, ttl=120):
+        """Try to take a short-lived lock shared by the worker and the page. Returns a token or None."""
+        token = uuid.uuid4().hex
+        url, tok, _ = get_creds()
+        if url:
+            res = _redis(url, tok, "SET", PREFIX + "lock:" + name, token, "NX", "EX", str(int(ttl)))
+            return token if res else None
+        return token if _LOCAL_LOCK.acquire(blocking=False) else None
+
+    def release_lock(self, name, token):
+        url, tok, _ = get_creds()
+        if url:
+            if _redis(url, tok, "GET", PREFIX + "lock:" + name) == token:
+                _redis(url, tok, "DEL", PREFIX + "lock:" + name)
+            return
+        if _LOCAL_LOCK.locked():
+            _LOCAL_LOCK.release()
 
     def write(self, key, obj):
         payload = json.dumps(obj, default=str)
