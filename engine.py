@@ -1,3 +1,4 @@
+import re
 """Demo (paper) trading engine. Simulation only: no orders, no accounts, no credentials.
 
 Rules
@@ -283,7 +284,7 @@ def needs_awake(s, state, now_utc=None):
     now_utc = now_utc if now_utc is not None else pd.Timestamp.now(tz="UTC")
     if any(t["status"] == "OPEN" for t in state.get("trades", [])):
         return "open trades are being managed"
-    if str(s.get("notify_telegram_token") or "").strip() and str(s.get("notify_telegram_chat") or "").strip():
+    if str(s.get("notify_telegram_token") or "").strip() and _telegram_chats(s):
         return "Telegram is on (replies to your message, sends new signals)"
     if s["window_lane"] == "PAUSED":
         return "trading is paused (stays awake so Start is instant)"
@@ -919,13 +920,35 @@ def _friendly_reason(reason):
     }.get(str(reason or "").upper(), str(reason or "closed").replace("_", " ").lower())
 
 
+def _telegram_chats(s):
+    """Telegram chat IDs saved in settings. One ID, or more separated by commas or spaces."""
+    out = []
+    raw = str((s or {}).get("notify_telegram_chat") or "")
+    for piece in raw.replace(";", ",").replace(",", " ").split():
+        if re.match(r"^-?\d+$", piece) and piece not in out:
+            out.append(piece)
+    return out
+
+
 def _notifier(s):
     """Return the phone-message sender for the saved settings, or None when messaging is off."""
     topic = str((s or {}).get("notify_topic") or "").strip()
     tg_token = str((s or {}).get("notify_telegram_token") or "").strip()
-    tg_chat = str((s or {}).get("notify_telegram_chat") or "").strip()
-    if tg_token and tg_chat:
-        return lambda title, body, priority=3, tags=None: providers.telegram_send(tg_token, tg_chat, title, body)
+    tg_chats = _telegram_chats(s)
+    if tg_token and tg_chats:
+        def _send_telegram(title, body, priority=3, tags=None):
+            errors = []
+            for cid in tg_chats:
+                try:
+                    providers.telegram_send(tg_token, cid, title, body)
+                except Exception as exc:                  # noqa: BLE001 - one bad chat must not stop the others
+                    errors.append(f"{cid}: {exc}")
+            if errors and len(errors) == len(tg_chats):
+                raise RuntimeError("; ".join(errors))
+            if errors:
+                print("[notify] some chats failed: " + "; ".join(errors), flush=True)
+            return True
+        return _send_telegram
     if topic:
         return lambda title, body, priority=3, tags=None: providers.notify_send(topic, title, body, priority=priority, tags=tags)
     return None

@@ -1300,43 +1300,59 @@ with tab_set:
 
     with st.expander("📱 Phone message when a trade opens or closes (free)"):
         st.markdown("**Telegram (recommended)** — free, and no shared daily limit.")
-        st.caption(f"Telegram saved now: **{'yes' if (S.get('notify_telegram_token') and S.get('notify_telegram_chat')) else 'not set'}**"
-                   + (f" · chat ID {S.get('notify_telegram_chat')}" if S.get('notify_telegram_chat') else ""))
+        st.caption(f"Telegram saved now: **{'yes' if (S.get('notify_telegram_token') and engine._telegram_chats(S)) else 'not set'}**"
+                   + (f" · chat IDs {', '.join(engine._telegram_chats(S))}" if engine._telegram_chats(S) else ""))
+        st.caption("More than one phone: put each chat ID, separated by a comma. To add your brother, "
+                   "ask him to send any message to the bot. The bot replies with his chat ID. "
+                   "Paste that ID here after yours.")
         with st.form("telegram_form"):
             tg_tok_new = st.text_input("Telegram bot token", value=str(S.get("notify_telegram_token") or ""),
                                        type="password", placeholder="123456789:AA...")
-            tg_chat_new = st.text_input("Telegram chat ID", value=str(S.get("notify_telegram_chat") or ""),
-                                        placeholder="123456789")
+            tg_chat_new = st.text_input("Telegram chat IDs (comma between two IDs)", value=str(S.get("notify_telegram_chat") or ""),
+                                        placeholder="8997729533, 1234567890")
             save_tg = st.form_submit_button("Save Telegram and send a test")
         if save_tg:
+            import re as _re
             tok_clean = str(tg_tok_new or "").strip()
-            chat_clean = str(tg_chat_new or "").strip()
+            raw_chat = str(tg_chat_new or "").strip()
+            pieces = [x for x in raw_chat.replace(";", ",").replace(",", " ").split() if x]
+            bad = [x for x in pieces if not _re.match(r"^-?\d+$", x)]
+            chat_list = engine._telegram_chats({"notify_telegram_chat": raw_chat})
             tg_error = None
-            tg_sent = False
-            if bool(tok_clean) != bool(chat_clean):
+            tg_sent_to, tg_failed = [], []
+            if bad:
+                tg_error = f"These chat IDs are not numbers: {', '.join(bad)}"
+            elif bool(tok_clean) != bool(chat_list):
                 tg_error = "Fill both the bot token and the chat ID, or leave both empty to turn Telegram off."
-            elif tok_clean and chat_clean:
-                try:
-                    providers.telegram_send(tok_clean, chat_clean, "Test from your trader",
-                                            "If you see this, phone messages work. You get one when a trade "
-                                            "opens, one at the 1:1 target, and one when it closes.")
-                    tg_sent = True
-                except Exception as exc:                        # noqa: BLE001
-                    tg_error = f"{type(exc).__name__}: {exc}"
-            if tg_error and (not tok_clean or not chat_clean or not tg_sent):
+            elif tok_clean and chat_list:
+                for cid in chat_list:
+                    try:
+                        providers.telegram_send(tok_clean, cid, "Test from your trader",
+                                                "If you see this, phone messages work. You get one when a trade "
+                                                "opens, one at the 1:1 target, and one when it closes.")
+                        tg_sent_to.append(cid)
+                    except Exception as exc:                    # noqa: BLE001
+                        tg_failed.append(f"{cid}: {type(exc).__name__}: {exc}")
+                if not tg_sent_to:
+                    tg_error = "; ".join(tg_failed)
+            if tg_error:
                 st.error("Not saved. The test message did not go out: " + tg_error +
-                         ". Check the token, the chat ID, and that you sent /start to your bot in Telegram.")
+                         ". Check the token, the chat IDs, and that each phone sent a message to your bot in Telegram.")
             else:
                 current = engine.merge_settings(STORE.read("settings"))
                 current["notify_telegram_token"] = tok_clean
-                current["notify_telegram_chat"] = chat_clean
+                current["notify_telegram_chat"] = ", ".join(chat_list)
                 STORE.write("settings", current)
                 read_key.clear()
-                st.success("Saved." + (" A test message was sent — check Telegram." if tg_sent
+                st.success("Saved." + (f" A test message was sent to: {', '.join(tg_sent_to)}." if tg_sent_to
                                        else " Telegram messages are now off."))
+                if tg_failed:
+                    st.warning("Saved, but the test did not reach: " + "; ".join(tg_failed) +
+                               ". Check that this chat sent a message to the bot in Telegram.")
         st.caption("When Telegram is set, Telegram is used and the ntfy topic below is ignored. "
-                   "Any message you send to the bot gets a status reply. The app stays awake to answer "
-                   "and to send a message when a new signal is picked.")
+                   "Any message sent to the bot from a saved chat gets a status reply. "
+                   "A chat that is not saved yet gets its own chat ID back, so you can add it. "
+                   "The app stays awake to answer and to send a message when a new signal is picked.")
         st.markdown("**ntfy (old option)**")
         st.caption("Install the free app **ntfy** on your phone (Play Store or App Store). In the app, "
                    "tap **+** and type a topic name that only you know. Type the same name here and save. "

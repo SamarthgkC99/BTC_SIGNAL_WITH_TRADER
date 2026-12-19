@@ -93,8 +93,8 @@ def telegram_bot():
         try:
             s = engine.merge_settings(STORE.read("settings"))
             token = str(s.get("notify_telegram_token") or "").strip()
-            chat = str(s.get("notify_telegram_chat") or "").strip()
-            if not (token and chat):
+            chats = engine._telegram_chats(s)
+            if not (token and chats):
                 offset = None
                 time.sleep(20)
                 continue
@@ -109,14 +109,24 @@ def telegram_bot():
                 offset = int(upd["update_id"]) + 1
                 msg = upd.get("message") or {}
                 cid = str((msg.get("chat") or {}).get("id") or "")
-                if cid != chat:                               # only the saved chat gets a reply
+                if not cid:
+                    continue
+                if cid not in chats:                          # unknown chat: only tell it its ID
+                    try:
+                        providers.telegram_send(
+                            token, cid, "BTC trader: add this chat",
+                            f"Your chat ID is {cid}.\n\nSend this number to the trader owner. "
+                            "After it is added, this chat gets every new signal. "
+                            "Any message here then shows the latest status.")
+                    except Exception as exc:                  # noqa: BLE001
+                        print(f"[bot] reply to new chat failed: {type(exc).__name__}: {exc}", flush=True)
                     continue
                 state = STORE.read("state") or {}
                 try:
                     status = engine.status_text(s, state)
                 except Exception as exc:                      # noqa: BLE001
                     status = f"Could not read the trader state: {type(exc).__name__}: {exc}"
-                providers.telegram_send(token, chat, "BTC trader status", status)
+                providers.telegram_send(token, cid, "BTC trader status", status)
         except Exception as exc:                              # noqa: BLE001
             print(f"[bot] {type(exc).__name__}: {exc}", flush=True)
             time.sleep(5)
