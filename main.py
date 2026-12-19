@@ -58,7 +58,7 @@ def fx_capturer():
             print(f"[fx] ₹{rate:,.2f} per $1 from {source}", flush=True)
         except Exception as exc:                                      # noqa: BLE001
             print(f"[fx] cannot capture the USD->INR rate: {exc}", flush=True)
-        time.sleep(3600)
+        time.sleep(7200)
 
 
 def worker():
@@ -101,7 +101,7 @@ def telegram_bot():
             chats = engine._telegram_chats(s)
             if not (token and chats):
                 offset = None
-                time.sleep(20)
+                time.sleep(30)
                 continue
             r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates",
                              params={"offset": offset, "timeout": 25}, timeout=40)
@@ -134,7 +134,7 @@ def telegram_bot():
                 providers.telegram_send(token, cid, "BTC trader status", status)
         except Exception as exc:                              # noqa: BLE001
             print(f"[bot] {type(exc).__name__}: {exc}", flush=True)
-            time.sleep(5)
+            time.sleep(15)
 
 
 def main():
