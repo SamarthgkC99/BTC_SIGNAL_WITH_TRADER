@@ -1184,8 +1184,11 @@ with tab_set:
                                 "the rest runs to 1.5R after the 1:1 part is booked",
                                 0.5, 5.0, float(S.get("tp_rr", 1.5) or 1.5), 0.1)
         partial_tp_pct = st.number_input("Close this % of the lot at the 1:1 target (0 = off; the stop of "
-                                         "the rest moves to the entry price)",
+                                         "the rest moves to a fee-safe price at or past the entry)",
                                          0, 95, int(float(S.get("partial_tp_pct", 75.0) or 0)), 5)
+        min_profit_inr = st.number_input("Minimum profit to lock after fees (₹) — after the 75% close the stop "
+                                         "moves so the whole trade nets at least this, fees included (0 = break-even after fees)",
+                                         0.0, 100000.0, float(S.get("min_profit_after_fees_inr", 0.0) or 0.0), 5.0)
         swing_lookback = st.number_input("Structure lookback (candles each side of a swing high/low)",
                                          2, 50, int(S.get("swing_lookback", 10) or 10), 1)
         entry_at_level = st.checkbox("Enter at the level candle instead of the signal (off by default) — the "
@@ -1233,6 +1236,7 @@ with tab_set:
                        fee_pct=fee_pct, max_hold_bars=int(max_hold_bars),
                        max_window_trades=int(max_window_trades),
                        tp_rr=float(tp_rr), partial_tp_pct=float(partial_tp_pct),
+                       min_profit_after_fees_inr=float(min_profit_inr),
                        swing_lookback=int(swing_lookback),
                        entry_at_level=bool(entry_at_level),
                        skip_thursday=bool(skip_thursday),

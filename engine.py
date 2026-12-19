@@ -1,3 +1,4 @@
+import math
 import re
 """Demo (paper) trading engine. Simulation only: no orders, no accounts, no credentials.
 
@@ -66,6 +67,7 @@ DEFAULT_SETTINGS = dict(
     max_window_trades=4,              # automatic window entries per IST day; Force/test is unlimited
     tp_rr=1.5,                        # final target distance = this multiple of the stop distance (1.5 = 1.5R)
     partial_tp_pct=75.0,              # % of the lot closed at the 1:1 target; 0 = off, the rest runs to tp_rr
+    min_profit_after_fees_inr=0.0,    # after the 1:1 part, move the stop so the whole trade nets at least this (₹) after fees
     swing_lookback=10,                # candles each side that confirm a swing high/low (the structure)
     skip_thursday=True,               # trade only Tuesday and Wednesday (no new entries on Thursday)
     carry_in_signal=False,            # use that day's newest signal from before 19:00 at the window's first cycle
@@ -114,6 +116,24 @@ def _pnl(t, exit_price):
     gross = t["qty"] * (exit_price - t["entry_price"]) * t["side_num"]
     fee = (t["lot_usd"] + t["qty"] * exit_price) * t["fee_pct"] / 100.0
     return gross, fee, gross - fee
+
+
+def _fee_safe_price(qty, entry, side, fee_pct, target_net=0.0, booked_net=0.0):
+    """Exit price of the open qty that makes booked_net + this exit's net equal target_net after fees.
+
+    Rounded in the user's favour (up for a BUY, down for a SELL) so fees are fully covered.
+    """
+    qty = float(qty or 0.0)
+    entry = float(entry or 0.0)
+    f = max(0.0, float(fee_pct or 0.0)) / 100.0
+    if qty <= 0 or entry <= 0 or f >= 1.0 or not side:
+        return None
+    need = float(target_net or 0.0) - float(booked_net or 0.0)
+    if side > 0:
+        x = (need / qty + entry * (1.0 + f)) / (1.0 - f)
+        return math.ceil(round(x * 100.0, 6)) / 100.0
+    x = (entry * (1.0 - f) - need / qty) / (1.0 + f)
+    return math.floor(round(x * 100.0, 6)) / 100.0
 
 
 def lane_of(trade):
@@ -180,9 +200,15 @@ def _book_partial(t, price, exit_time_iso):
     gross = close_qty * (float(price) - entry) * side
     fee = (close_qty * entry + close_qty * float(price)) * float(t.get("fee_pct") or 0.0) / 100.0
     net = gross - fee
+    # Move the stop to the price where the whole trade still nets at least the locked profit
+    # (₹0 by default) after every fee: entry part, partial exit and rest exit.
+    stop = entry
+    safe = _fee_safe_price(qty, entry, side, t.get("fee_pct"), float(t.get("lock_profit_usd") or 0.0), net)
+    if safe is not None:
+        stop = max(safe, entry) if side > 0 else min(safe, entry)
     t.update(partial_done=True, partial_exit_price=float(price), partial_exit_time=exit_time_iso,
              partial_qty=close_qty, partial_gross_usd=gross, partial_fee_usd=fee, partial_pnl_usd=net,
-             qty=qty - close_qty, lot_usd=(qty - close_qty) * entry, stop_price=entry)
+             qty=qty - close_qty, lot_usd=(qty - close_qty) * entry, stop_price=stop)
     if t.get("risk_usd"):
         t["partial_r_multiple"] = round(net / float(t["risk_usd"]), 3)
 
@@ -627,8 +653,20 @@ def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso,
         risk = abs(entry - float(stop_price))
         tp_rr = float(s.get("tp_rr", 1.0) or 1.0)
         part = float(s.get("partial_tp_pct", 0.0) or 0.0)
-        trade.update(stop_price=float(stop_price), target_price=float(target_price),
-                     risk_usd=round(qty * risk, 6), tp_rr=tp_rr)
+        rate = 0.0
+        try:
+            rate = float(s.get("usd_inr") or 0.0)
+        except (TypeError, ValueError):
+            rate = 0.0
+        lock_inr = max(0.0, float(s.get("min_profit_after_fees_inr") or 0.0))
+        lock_usd = lock_inr / rate if (lock_inr > 0 and rate > 0) else 0.0
+        # The final target must also cover the fees (and the locked profit) on a full exit.
+        safe_t = _fee_safe_price(qty, entry, side, s.get("fee_pct"), lock_usd, 0.0)
+        target = float(target_price)
+        if safe_t is not None:
+            target = max(target, safe_t) if side > 0 else min(target, safe_t)
+        trade.update(stop_price=float(stop_price), target_price=target,
+                     risk_usd=round(qty * risk, 6), tp_rr=tp_rr, lock_profit_usd=round(lock_usd, 6))
         if 0.0 < part < 100.0 and tp_rr > 1.0:                  # partial close at 1:1, rest runs to tp_rr
             trade.update(partial_tp_pct=part, partial_done=False,
                          first_target_price=entry + risk if side > 0 else entry - risk)
@@ -1069,9 +1107,11 @@ def notify_changes(s, prior, state):
                 money = f"₹{pnet * rate:+,.0f}" if rate else f"${pnet:+,.2f}"
                 body = (f"1:1 target hit at ${ppx:,.2f}: close {pct_close:g}% of the lot now.\n"
                         f"Booked: {money}" + (f" (${pnet:+,.2f})" if rate else "") + "\n"
-                        f"The rest ({100 - pct_close:g}%) runs to ${float(t.get('target_price') or 0):,.2f} "
-                        f"with the stop moved to the entry ${float(t.get('entry_price') or 0):,.2f}.\n"
-                        f"On Delta: close {pct_close:g}% of the position.")
+                        f"The rest ({100 - pct_close:g}%) runs to ${float(t.get('target_price') or 0):,.2f}.\n"
+                        f"Stop moved to ${float(t.get('stop_price') or 0):,.2f} (entry ${float(t.get('entry_price') or 0):,.2f}): "
+                        "at this stop the whole trade still ends at zero or a small profit after all fees.\n"
+                        f"On Delta: close {pct_close:g}% of the position and move the stop of the rest to "
+                        f"${float(t.get('stop_price') or 0):,.2f}.")
                 send(f"{side} 1:1 hit: close {pct_close:g}% now", body,
                                       priority=5, tags=["moneybag"])
             elif t.get("status") == "OPEN":
