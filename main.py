@@ -34,7 +34,7 @@ def start_streamlit():
 
 
 def pinger():
-    url = os.environ.get("RENDER_EXTERNAL_URL")
+    url = os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL")
     while url:
         time.sleep(600)
         try:
