@@ -1154,6 +1154,14 @@ with tab_set:
                 "saved": "Connected via credentials saved on this server (lost if the server is rebuilt — "
                          "use environment variables to make it permanent).",
                 None: "Not connected: using a local file (lost on restart on free hosting)."}[origin])
+    env_seen = sorted(k for k in os.environ
+                      if any(t in k.upper() for t in ("UPSTASH", "DELTA", "KV_REST", "REDIS")))
+    with st.expander("Host variable names the app can see (names only, no values)"):
+        st.caption("These variable names exist in the app's environment right now: "
+                   + (", ".join(env_seen) if env_seen else "NONE. No matching variable was found.")
+                   + ". Upstash needs UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN. "
+                   "Delta needs DELTA_API_KEY, DELTA_API_SECRET and (optional) DELTA_ENV. "
+                   "After you change variables on Voroa, redeploy the service so it reads them.")
     if origin == "env":
         host = (url_now or "").replace("https://", "").split(".")[0]
         st.success(f"Connected via environment variables ✓ (database {host[:4]}…{host[-3:]}). "

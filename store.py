@@ -28,11 +28,26 @@ def _norm_url(url: str) -> str:
     return url
 
 
+def _env(name: str) -> str:
+    return str(os.environ.get(name) or "").strip()
+
+
+# Accepted variable name pairs (first one found wins). Values are trimmed of spaces.
+_ENV_PAIRS = [
+    ("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"),
+    ("UPSTASH_REDIS_URL", "UPSTASH_REDIS_TOKEN"),
+    ("UPSTASH_URL", "UPSTASH_TOKEN"),
+    ("KV_REST_API_URL", "KV_REST_API_TOKEN"),
+    ("REDIS_REST_URL", "REDIS_REST_TOKEN"),
+]
+
+
 def get_creds():
     """Return (url, token, origin). origin is 'env', 'saved' or None."""
-    url, token = os.environ.get("UPSTASH_REDIS_REST_URL"), os.environ.get("UPSTASH_REDIS_REST_TOKEN")
-    if url and token:
-        return _norm_url(url), token.strip(), "env"
+    for _ku, _kt in _ENV_PAIRS:
+        url, token = _env(_ku), _env(_kt)
+        if url and token:
+            return _norm_url(url), token, "env"
     try:
         with open(CREDS_FILE, encoding="utf-8") as fh:
             d = json.load(fh)
