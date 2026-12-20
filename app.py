@@ -1457,13 +1457,13 @@ with tab_set:
         try:
             cur = engine.merge_settings(STORE.read("settings"))
             _env_k, _env_s, _ = delta._creds({})
-            cur_key = dk_new.strip() or _env_k or str(cur.get("delta_api_key") or "").strip()
-            cur_sec = ds_new.strip() or _env_s or str(cur.get("delta_api_secret") or "").strip()
+            cur_key = delta._clean(dk_new) or _env_k or delta._clean(cur.get("delta_api_key"))
+            cur_sec = delta._clean(ds_new) or _env_s or delta._clean(cur.get("delta_api_secret"))
             if not (cur_key and cur_sec):
                 st.error("Enter both the Delta API key and the API secret, or set DELTA_API_KEY and "
                          "DELTA_API_SECRET as environment variables, then save.")
             else:
-                if not (_env_k and _env_s and not dk_new.strip()):    # keys from the environment stay there
+                if not (_env_k and _env_s and not delta._clean(dk_new)):    # keys from the environment stay there
                     cur["delta_api_key"] = cur_key
                     cur["delta_api_secret"] = cur_sec
                 STORE.write("settings", cur)

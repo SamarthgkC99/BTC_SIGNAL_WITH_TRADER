@@ -42,16 +42,24 @@ class DeltaError(Exception):
 
 # ------------------------------------------------------------------ settings helpers
 
+def _clean(value):
+    """Remove spaces, line breaks and wrapping quotes that a copy-paste can add to a key or secret."""
+    v = "".join(str(value or "").split())
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return v
+
+
 def _creds(s):
     """API key, secret and account. Environment variables win when both are set (they survive deploys)."""
     s = s or {}
-    env_key = str(os.environ.get("DELTA_API_KEY") or "").strip()
-    env_secret = str(os.environ.get("DELTA_API_SECRET") or "").strip()
+    env_key = _clean(os.environ.get("DELTA_API_KEY"))
+    env_secret = _clean(os.environ.get("DELTA_API_SECRET"))
     if env_key and env_secret:
         env = "live" if str(os.environ.get("DELTA_ENV") or "demo").strip().lower() == "live" else "demo"
         return env_key, env_secret, env
-    key = str(s.get("delta_api_key") or "").strip()
-    secret = str(s.get("delta_api_secret") or "").strip()
+    key = _clean(s.get("delta_api_key"))
+    secret = _clean(s.get("delta_api_secret"))
     env = "live" if str(s.get("delta_env") or "demo").strip().lower() == "live" else "demo"
     return key, secret, env
 
@@ -68,7 +76,7 @@ def _sign(secret, message):
     return hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-def _error_text(data, status):
+def _error_text(data, status, env=None):
     err = data.get("error") if isinstance(data, dict) else None
     code = msg = ""
     if isinstance(err, dict):
@@ -80,6 +88,13 @@ def _error_text(data, status):
         msg = str(data.get("message") or "")
     text = " ".join(x for x in (code, msg) if x).strip() or f"HTTP {status}"
     low = text.lower()
+    if "signature" in low:
+        acct = ENV_LABEL.get(env, env or "selected")
+        return (f"Delta refused the signature on the {acct} account (Signature Mismatch). "
+                "The key and the secret do not belong together, or this key was made for the other "
+                "account (Demo or LIVE). On Voroa, open DELTA_API_KEY and DELTA_API_SECRET and copy "
+                "both again from Delta, with no quotes or spaces. Check DELTA_ENV: 'demo' for a Demo "
+                "key, 'live' for a LIVE key.")
     if "whitelist" in low:
         return ("Delta refused the request: this server's IP address is not allowed on the API key "
                 f"({text}). Add the address shown in Voroa (Settings, the internet address box) to the "
@@ -87,9 +102,11 @@ def _error_text(data, status):
     return f"Delta API error: {text}"
 
 
-def _request(s, method, path, query=None, body=None, timeout=15):
+def _request(s, method, path, query=None, body=None, timeout=15, _env=None):
     """One signed Delta API v2 call. Returns the 'result' value; raises DeltaError."""
     key, secret, env = _creds(s)
+    if _env:
+        env = _env
     if not (key and secret):
         raise DeltaError("No Delta API key and secret are saved.")
     method = method.upper()
@@ -117,7 +134,7 @@ def _request(s, method, path, query=None, body=None, timeout=15):
     if not isinstance(data, dict):
         raise DeltaError(f"Delta replied with an unexpected answer (HTTP {r.status_code}).")
     if r.status_code >= 400 or data.get("success") is False or data.get("error"):
-        raise DeltaError(_error_text(data, r.status_code))
+        raise DeltaError(_error_text(data, r.status_code, env))
     return data.get("result", data)
 
 
@@ -163,7 +180,21 @@ def test_connection(s):
     key, secret, env = _creds(s)
     if not (key and secret):
         raise DeltaError("No Delta key found. Set DELTA_API_KEY and DELTA_API_SECRET on Voroa, or save the key on the page.")
-    wallets = _request(s, "GET", "/v2/wallet/balances")
+    try:
+        wallets = _request(s, "GET", "/v2/wallet/balances")
+    except DeltaError as exc:
+        if "signature" not in str(exc).lower():
+            raise
+        other = "live" if env == "demo" else "demo"
+        try:
+            _request(s, "GET", "/v2/wallet/balances", _env=other)
+        except DeltaError:
+            raise exc
+        raise DeltaError(
+            f"Signature mismatch on {ENV_LABEL[env]}, but the same key and secret work on "
+            f"{ENV_LABEL[other]}. The key belongs to the {ENV_LABEL[other]} account. "
+            f"Change DELTA_ENV on Voroa to '{other}' (or pick that account on this page), "
+            "then test again.")
     if isinstance(wallets, dict):
         wallets = wallets.get("result") or []
     lines = []
