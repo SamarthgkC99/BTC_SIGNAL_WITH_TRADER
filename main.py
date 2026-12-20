@@ -64,12 +64,18 @@ def fx_capturer():
 def worker():
     """Run one cycle right after each candle closes (plus once at start-up)."""
     last_done, retries = None, 0
+    last_read, settings = 0.0, None
     while True:
+        if settings is None or time.monotonic() - last_read >= 60:   # read settings once a minute
+            try:
+                settings = engine.merge_settings(STORE.read("settings"))
+            except Exception as exc:                              # noqa: BLE001
+                print(f"[worker] cannot read settings: {exc}", flush=True)
+                settings = None
+            last_read = time.monotonic()
         try:
-            settings = engine.merge_settings(STORE.read("settings"))
-            minutes = INTERVAL_MIN[settings["interval"]]
-        except Exception as exc:                                  # noqa: BLE001
-            print(f"[worker] cannot read settings: {exc}", flush=True)
+            minutes = INTERVAL_MIN[(settings or {}).get("interval", "5m")]
+        except Exception:                                         # noqa: BLE001
             minutes = 5
         now = pd.Timestamp.now(tz="UTC")
         boundary = now.floor(f"{minutes}min")
@@ -86,21 +92,23 @@ def worker():
             retries = 0 if ok else retries + 1
             if ok or retries >= 6:                                # give up on this candle after ~6 tries
                 last_done, retries = boundary, 0
-            time.sleep(10 if not ok else 1)
-        time.sleep(10)
+        time.sleep(15)
 
 
 def telegram_bot():
     """Reply to any Telegram message from the saved chat with the current trader status."""
     offset = None
+    last_read, s = 0.0, None
     while True:
-        time.sleep(2)
         try:
-            s = engine.merge_settings(STORE.read("settings"))
+            if s is None or time.monotonic() - last_read >= 30:       # read settings every 30 seconds
+                s = engine.merge_settings(STORE.read("settings"))
+                last_read = time.monotonic()
             token = str(s.get("notify_telegram_token") or "").strip()
             chats = engine._telegram_chats(s)
             if not (token and chats):
                 offset = None
+                s = None
                 time.sleep(30)
                 continue
             r = requests.get(f"https://api.telegram.org/bot{token}/getUpdates",
@@ -149,7 +157,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     while proc.poll() is None:
-        time.sleep(5)
+        time.sleep(30)
     sys.exit(proc.returncode or 1)
 
 

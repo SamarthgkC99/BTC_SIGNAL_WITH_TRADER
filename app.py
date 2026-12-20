@@ -317,7 +317,7 @@ with st.sidebar:
         except Exception as exc:                                # noqa: BLE001
             st.error(f"Could not save: {type(exc).__name__}")
     st.divider()
-    auto_refresh = st.checkbox("Auto-refresh every 5 seconds", value=True)
+    auto_refresh = st.checkbox("Auto-refresh every 30 seconds", value=True)
     refresh = st.button("Fetch fresh data now", type="primary")
     # (No global auto-refresh: only the data fragments below refresh, so the chart is not reloaded.)
 
@@ -354,7 +354,7 @@ st.caption("Educational research + demo (paper) trading only • No real orders 
 
 tab_study, tab_pnl, tab_act, tab_set = st.tabs(["📈 Study", "💰 Live P&L", "🧾 Trading activity", "⚙️ Settings"])
 
-@st.fragment(run_every=5 if auto_refresh else None)
+@st.fragment(run_every=30 if auto_refresh else None)
 def study_fragment():
     data_ok, fetch_error = True, None
     try:
@@ -416,7 +416,7 @@ def study_fragment():
                     f"O {live['open']:,.2f} / H {live['high']:,.2f} / L {live['low']:,.2f} / "
                     f"latest {live['close']:,.2f} {quote_currency}. Provisional until the interval ends.")
             st.caption(f"Active data source: {data_source} · Quote currency: {quote_currency} · "
-                       f"Candles loaded: {len(df)} · Auto-refresh: {'on (5s)' if auto_refresh else 'off'}")
+                       f"Candles loaded: {len(df)} · Auto-refresh: {'on (30s)' if auto_refresh else 'off'}")
             if provider != "Auto (fallback chain)" and not data_source.startswith(provider.split()[0]):
                 st.info(f"Your chosen provider ({provider}) failed, so data comes from {data_source}.")
             if quote_currency != "USDT":
@@ -594,7 +594,7 @@ def open_trade_levels_html():
     <div class="card2"><div class="lbl">Entry time</div><div class="val2">{time_txt}</div></div>
     <div class="card2"><div class="lbl">Live PnL</div><div class="val2" style="color:{pnl_color}">{pnl_usd_txt}</div><div class="sub2" style="color:{pnl_color}">{pnl_inr_txt}</div></div>
   </div>
-  <div class="live">{px_txt} · updates every 5 seconds</div>
+  <div class="live">{px_txt} · updates every 30 seconds</div>
 </div>
 <script>
   function _copy(txt) {{
@@ -620,9 +620,9 @@ def open_trade_levels_html():
         return None
 
 
-@st.fragment(run_every=5 if auto_refresh else None)
+@st.fragment(run_every=30 if auto_refresh else None)
 def levels_fragment():
-    """Open-trade levels box; refreshes every 5 seconds without touching the chart."""
+    """Open-trade levels box; refreshes every 30 seconds without touching the chart."""
     _lv_html = open_trade_levels_html()
     if _lv_html:
         st.iframe(_lv_html, height=290)
@@ -664,7 +664,7 @@ with tab_study:
     st.iframe(tv_html, height=tv_height)
     levels_fragment()
     study_fragment()
-@st.fragment(run_every=5 if auto_refresh else None)
+@st.fragment(run_every=30 if auto_refresh else None)
 def pnl_fragment():
     data_ok, fetch_error = True, None
     try:
@@ -1547,7 +1547,7 @@ with tab_set:
 
 
 # ================================================================= LATEST SIGNAL BOX (bottom of page)
-@st.fragment(run_every=5 if auto_refresh else None)
+@st.fragment(run_every=30 if auto_refresh else None)
 def latest_signal_fragment():
     st.divider()
     st.subheader("Latest signal")
