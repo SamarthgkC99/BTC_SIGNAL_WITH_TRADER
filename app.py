@@ -172,7 +172,8 @@ def _save_now(**changes):
         STORE.write("settings", current)
         read_key.clear()
         return True
-    except Exception:                                           # noqa: BLE001
+    except Exception as exc:                                    # noqa: BLE001
+        print(f"[settings] could not save: {type(exc).__name__}: {exc}", flush=True)
         return False
 
 
@@ -285,7 +286,10 @@ def inr_signed(amount, dec=2):
 IVS = ["5m", "15m", "1h"]
 with st.sidebar:
     st.header("Study settings")
-    compact = st.checkbox("Mobile / compact layout", value=False)
+    if not storemod.get_creds()[0]:
+        st.warning("Storage is not connected to Upstash. Settings are saved in a local file only and may "
+                   "reset when the app restarts. Check the connection in the ⚙️ Settings tab.")
+    compact = st.checkbox("Mobile / compact layout", value=bool(S.get("compact_layout", False)))
     RULES = ["Legacy (first version)", "Improved (fixes)"]
     if "cooldown_bars" not in st.session_state:
         st.session_state["cooldown_bars"] = int(S["cooldown_bars"])
@@ -323,9 +327,13 @@ with st.sidebar:
                         confirm_closes=confirm_closes, provider=provider, provider_fallback=provider_fallback,
                         rules_mode=rules_mode)
     _sb_saved = engine.merge_settings(read_key("settings")[0])
+    study_values["compact_layout"] = bool(compact)
     _sb_diff = {k: v for k, v in study_values.items() if _sb_saved.get(k) != v}
-    if _sb_diff and _save_now(**_sb_diff):                       # auto-save every sidebar change
-        S.update(_sb_diff)
+    if _sb_diff:
+        if _save_now(**_sb_diff):                                # auto-save every sidebar change
+            S.update(_sb_diff)
+        else:
+            st.sidebar.error("Could not save. Check the Storage connection in the ⚙️ Settings tab.")
     if st.button("Apply these study settings + provider to the trader"):
         try:
             set_settings(**study_values)
@@ -333,7 +341,10 @@ with st.sidebar:
         except Exception as exc:                                # noqa: BLE001
             st.error(f"Could not save: {type(exc).__name__}")
     st.divider()
-    auto_refresh = st.checkbox("Auto-refresh every 30 seconds", value=True)
+    auto_refresh = st.checkbox("Auto-refresh every 30 seconds", value=bool(S.get("auto_refresh", True)))
+    if bool(engine.merge_settings(read_key("settings")[0]).get("auto_refresh", True)) != bool(auto_refresh):
+        if _save_now(auto_refresh=bool(auto_refresh)):
+            S["auto_refresh"] = bool(auto_refresh)
     refresh = st.button("Fetch fresh data now", type="primary")
     # (No global auto-refresh: only the data fragments below refresh, so the chart is not reloaded.)
 
@@ -1161,7 +1172,8 @@ with tab_set:
                    + (", ".join(env_seen) if env_seen else "NONE. No matching variable was found.")
                    + ". Upstash needs UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN. "
                    "Delta needs DELTA_API_KEY, DELTA_API_SECRET and (optional) DELTA_ENV. "
-                   "After you change variables on Voroa, redeploy the service so it reads them.")
+                   "On Voroa each variable must be on at runtime (turn OFF the Build-time switch). "
+                   "After you change or link variables, redeploy the service so it reads them.")
     if origin == "env":
         host = (url_now or "").replace("https://", "").split(".")[0]
         st.success(f"Connected via environment variables ✓ (database {host[:4]}…{host[-3:]}). "
@@ -1285,9 +1297,12 @@ with tab_set:
             _ts_diff[_k] = _v
     if round(float(_ts_saved.get("initial_balance", 0)) * INR, 0) != round(float(initial_balance_inr), 0):
         _ts_diff["initial_balance"] = float(initial_balance)
-    if _ts_diff and _save_now(**_ts_diff):                       # auto-save every change, no Save click needed
-        S.update(_ts_diff)
-        st.caption("Saved automatically.")
+    if _ts_diff:
+        if _save_now(**_ts_diff):                            # auto-save every change, no Save click needed
+            S.update(_ts_diff)
+            st.caption("Saved automatically to the database.")
+        else:
+            st.error("Could not save your change. Check the Storage connection and try again.")
     if saved:
         try:
             new = engine.merge_settings(STORE.read("settings"))              # fresh copy, not the cached one
@@ -1399,15 +1414,45 @@ with tab_set:
         else:
             dk_new = st.text_input("Delta API key", type="password", placeholder=_dk_ph)
             ds_new = st.text_input("Delta API secret", type="password", placeholder=_ds_ph)
-        if _d_from_env and _denv_env_set:
-            d_env_pick = "LIVE (real money)" if _denv_now == "live" else "Demo (fake money)"
-            st.caption(f"Delta account: {_denv_txt} — set by the host variable DELTA_ENV.")
-        else:
-            d_env_pick = st.selectbox("Delta account for this key", ["Demo (fake money)", "LIVE (real money)"],
-                                      index=1 if _denv_now == "live" else 0)
-        d_on = st.checkbox("Master switch: let Voroa send the orders to Delta by itself for new trades "
-                           "(start with Demo)", value=bool(S.get("delta_enabled")))
         save_delta = st.form_submit_button("Save Delta settings")
+    if not (_d_from_env and _denv_env_set):
+        def _delta_env_changed():
+            want = "live" if str(st.session_state.get("delta_env_box", "Demo")).startswith("LIVE") else "demo"
+            if _save_now(delta_env=want):
+                S["delta_env"] = want
+                st.session_state["delta_note"] = ("success", f"Delta account saved: {delta.ENV_LABEL[want]}.")
+            else:
+                st.session_state["delta_note"] = ("error", "Could not save the Delta account. Check the Storage connection.")
+        _env_opts = ["Demo (fake money)", "LIVE (real money)"]
+        _env_cur = "LIVE (real money)" if _denv_now == "live" else "Demo (fake money)"
+        st.selectbox("Delta account for this key", _env_opts, index=_env_opts.index(_env_cur),
+                     key="delta_env_box", on_change=_delta_env_changed)
+    else:
+        st.caption(f"Delta account: {_denv_txt} — set by the host variable DELTA_ENV.")
+
+    def _delta_switch_changed():
+        want = bool(st.session_state.get("delta_enabled_box"))
+        _k_chk, _s_chk, _ = delta._creds(S)
+        if want and not (_k_chk and _s_chk):
+            st.session_state["delta_enabled_box"] = False
+            st.session_state["delta_note"] = ("error", "Add the Delta API key and secret first. "
+                                                         "The master switch stays OFF.")
+            return
+        chg = {"delta_enabled": want}
+        if want and not S.get("delta_enabled"):
+            chg["delta_enabled_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+        if _save_now(**chg):
+            S.update(chg)
+            st.session_state["delta_note"] = ("success", "Delta master switch is now " + ("ON." if want else "OFF."))
+        else:
+            st.session_state["delta_enabled_box"] = not want
+            st.session_state["delta_note"] = ("error", "Could not save the master switch. Check the Storage connection.")
+
+    st.checkbox("Master switch: let Voroa send the orders to Delta by itself for new trades (start with Demo)",
+                value=bool(S.get("delta_enabled")), key="delta_enabled_box", on_change=_delta_switch_changed)
+    _dnote = st.session_state.pop("delta_note", None)
+    if _dnote:
+        (st.success if _dnote[0] == "success" else st.error)(_dnote[1])
     if save_delta:
         try:
             cur = engine.merge_settings(STORE.read("settings"))
@@ -1421,15 +1466,10 @@ with tab_set:
                 if not (_env_k and _env_s and not dk_new.strip()):    # keys from the environment stay there
                     cur["delta_api_key"] = cur_key
                     cur["delta_api_secret"] = cur_sec
-                if not (_d_from_env and _denv_env_set):
-                    cur["delta_env"] = "live" if d_env_pick.startswith("LIVE") else "demo"
-                if d_on and not cur.get("delta_enabled"):
-                    cur["delta_enabled_at"] = pd.Timestamp.now(tz="UTC").isoformat()
-                cur["delta_enabled"] = bool(d_on)
                 STORE.write("settings", cur)
                 read_key.clear()
                 S.update(cur)
-                st.success("Delta settings saved. Master switch is " + ("ON." if d_on else "OFF."))
+                st.success("Delta key saved. Master switch is " + ("ON." if cur.get("delta_enabled") else "OFF."))
                 st.rerun()
         except Exception as exc:                                # noqa: BLE001
             st.error(f"Could not save the Delta settings: {type(exc).__name__}")
@@ -1495,16 +1535,27 @@ with tab_set:
         st.caption("More than one phone: put each chat ID, separated by a comma. To add your brother, "
                    "ask him to send any message to the bot. The bot replies with his chat ID. "
                    "Paste that ID here after yours.")
-        with st.form("telegram_form"):
-            tg_tok_new = st.text_input("Telegram bot token", value=str(S.get("notify_telegram_token") or ""),
-                                       type="password", placeholder="123456789:AA...")
-            tg_chat_new = st.text_input("Telegram chat IDs (comma between two IDs)", value=str(S.get("notify_telegram_chat") or ""),
-                                        placeholder="8997729533, 1234567890")
-            save_tg = st.form_submit_button("Save Telegram and send a test")
+        def _tg_save():
+            tok_v = str(st.session_state.get("tg_tok_box") or "").strip()
+            chat_v = str(st.session_state.get("tg_chat_box") or "").strip()
+            if _save_now(notify_telegram_token=tok_v, notify_telegram_chat=chat_v):
+                S["notify_telegram_token"] = tok_v
+                S["notify_telegram_chat"] = chat_v
+            else:
+                st.session_state["tg_note"] = ("error", "Could not save the Telegram fields. "
+                                                         "Check the Storage connection.")
+        st.text_input("Telegram bot token", value=str(S.get("notify_telegram_token") or ""),
+                      type="password", placeholder="123456789:AA...", key="tg_tok_box", on_change=_tg_save)
+        st.text_input("Telegram chat IDs (comma between two IDs)", value=str(S.get("notify_telegram_chat") or ""),
+                      placeholder="8997729533, 1234567890", key="tg_chat_box", on_change=_tg_save)
+        _tgnote = st.session_state.pop("tg_note", None)
+        if _tgnote:
+            (st.success if _tgnote[0] == "success" else st.error)(_tgnote[1])
+        save_tg = st.button("Save Telegram and send a test")
         if save_tg:
             import re as _re
-            tok_clean = str(tg_tok_new or "").strip()
-            raw_chat = str(tg_chat_new or "").strip()
+            tok_clean = str(st.session_state.get("tg_tok_box") or "").strip()
+            raw_chat = str(st.session_state.get("tg_chat_box") or "").strip()
             pieces = [x for x in raw_chat.replace(";", ",").replace(",", " ").split() if x]
             bad = [x for x in pieces if not _re.match(r"^-?\d+$", x)]
             chat_list = engine._telegram_chats({"notify_telegram_chat": raw_chat})
@@ -1526,7 +1577,7 @@ with tab_set:
                 if not tg_sent_to:
                     tg_error = "; ".join(tg_failed)
             if tg_error:
-                st.error("Not saved. The test message did not go out: " + tg_error +
+                st.error("The values are saved, but the test message did not go out: " + tg_error +
                          ". Check the token, the chat IDs, and that each phone sent a message to your bot in Telegram.")
             else:
                 current = engine.merge_settings(STORE.read("settings"))
@@ -1551,17 +1602,24 @@ with tab_set:
                    "Then you get one message on your phone when a trade opens and one when it closes. "
                    "No account, no card, no cost.")
         st.caption(f"Topic saved now: **{S.get('notify_topic') or 'not set'}**")
-        with st.form("notify_form"):
-            topic_new = st.text_input("Topic name (letters, numbers, - and _)",
-                                      value=str(S.get("notify_topic") or ""),
-                                      placeholder="btc-trader-7f3k9x")
-            save_topic = st.form_submit_button("Save topic and send a test")
+        def _topic_save():
+            _tv = str(st.session_state.get("ntfy_topic_box") or "").strip()
+            if _save_now(notify_topic=_tv):
+                S["notify_topic"] = _tv
+            else:
+                st.session_state["ntfy_note"] = ("error", "Could not save the topic. Check the Storage connection.")
+        st.text_input("Topic name (letters, numbers, - and _)",
+                      value=str(S.get("notify_topic") or ""),
+                      placeholder="btc-trader-7f3k9x", key="ntfy_topic_box", on_change=_topic_save)
+        _ntnote = st.session_state.pop("ntfy_note", None)
+        if _ntnote:
+            (st.success if _ntnote[0] == "success" else st.error)(_ntnote[1])
+        save_topic = st.button("Save topic and send a test")
         if save_topic:
-            clean = str(topic_new or "").strip()
-            prior_topic = str((engine.merge_settings(STORE.read("settings")) or {}).get("notify_topic") or "").strip()
+            clean = str(st.session_state.get("ntfy_topic_box") or "").strip()
             test_sent = False
             test_error = None
-            if clean and clean != prior_topic:
+            if clean:
                 try:
                     providers.notify_send(clean, "Test from your trader",
                                           "If you see this, phone messages work. You get one when a trade "
@@ -1585,9 +1643,8 @@ with tab_set:
                     st.error("Saved the topic, but the test message did not go out: " + test_error +
                              ". Check that the phone app follows the same topic name.")
             else:
-                st.success("Saved." + (" A test message was sent — check your phone." if (clean and test_sent)
-                                       else (" Phone messages are now off." if not clean
-                                             else " Topic unchanged; no new test sent.")))
+                st.success("Saved." + (" A test message was sent — check your phone." if clean
+                                       else " Phone messages are now off."))
         st.caption("The message only arrives while the trader is awake. On the free Render plan it sleeps "
                    "outside the trade window, so messages come during the Tuesday-Thursday evening window "
                    "and just after the 11:00 pm close. On your own server it is always awake. "
