@@ -50,18 +50,32 @@ def _clean(value):
     return v
 
 
-def _creds(s):
+def _creds(s, use_env=True):
     """API key, secret and account. Environment variables win when both are set (they survive deploys)."""
     s = s or {}
     env_key = _clean(os.environ.get("DELTA_API_KEY"))
     env_secret = _clean(os.environ.get("DELTA_API_SECRET"))
-    if env_key and env_secret:
+    if use_env and env_key and env_secret:
         env = "live" if str(os.environ.get("DELTA_ENV") or "demo").strip().lower() == "live" else "demo"
         return env_key, env_secret, env
     key = _clean(s.get("delta_api_key"))
     secret = _clean(s.get("delta_api_secret"))
     env = "live" if str(s.get("delta_env") or "demo").strip().lower() == "live" else "demo"
     return key, secret, env
+
+
+def key_info(s):
+    """Short safe description of the key in use (never the secret itself) to help spot a wrong copy."""
+    key, secret, _ = _creds(s)
+    if not (key and secret):
+        return ""
+    from_env = bool(_clean(os.environ.get("DELTA_API_KEY")) and _clean(os.environ.get("DELTA_API_SECRET")))
+    src = "host variables" if from_env else "database"
+    bits = [f"key starts {key[:4]} and ends {key[-4:]} ({len(key)} characters)",
+            f"secret {len(secret)} characters"]
+    if key == secret:
+        bits.append("KEY AND SECRET ARE IDENTICAL - wrong copy")
+    return f"Delta credentials from the {src}: " + "; ".join(bits) + "."
 
 
 def enabled(s):
@@ -102,9 +116,9 @@ def _error_text(data, status, env=None):
     return f"Delta API error: {text}"
 
 
-def _request(s, method, path, query=None, body=None, timeout=15, _env=None):
+def _request(s, method, path, query=None, body=None, timeout=15, _env=None, _use_env=True):
     """One signed Delta API v2 call. Returns the 'result' value; raises DeltaError."""
-    key, secret, env = _creds(s)
+    key, secret, env = _creds(s, use_env=_use_env)
     if _env:
         env = _env
     if not (key and secret):
@@ -209,9 +223,37 @@ def wallet_balances(s, timeout=10, try_other=True):
     return env, rows
 
 
+def _saved_key_hint(s):
+    """When the host variables fail with a signature error, check whether the key saved on the page works."""
+    s = s or {}
+    sk = _clean(s.get("delta_api_key"))
+    ss = _clean(s.get("delta_api_secret"))
+    ek = _clean(os.environ.get("DELTA_API_KEY"))
+    es = _clean(os.environ.get("DELTA_API_SECRET"))
+    if not (sk and ss) or (sk == ek and ss == es):
+        return ""
+    try:
+        _request(s, "GET", "/v2/wallet/balances", timeout=8, _use_env=False)
+    except DeltaError:
+        return ""
+    return ("GOOD NEWS: the key saved earlier in the database DOES work. The values in the host "
+            "variables DELTA_API_KEY and DELTA_API_SECRET are the wrong ones. Copy the working key "
+            "and secret again from Delta into those two variables on Voroa, then redeploy.")
+
+
 def test_connection(s):
     """Check the saved key. Returns a short plain-text summary; raises DeltaError on failure."""
-    env, rows = wallet_balances(s)
+    key, secret, _ = _creds(s)
+    if not (key and secret):
+        raise DeltaError("No Delta key found. Set DELTA_API_KEY and DELTA_API_SECRET on Voroa, or save the key on the page.")
+    try:
+        env, rows = wallet_balances(s)
+    except DeltaError as exc:
+        if "signature" in str(exc).lower():
+            hint = _saved_key_hint(s)
+            if hint:
+                raise DeltaError(str(exc) + " " + hint)
+        raise
     lines = [f"{sym}: {bal:,.4f} (available {avail:,.4f})" for sym, bal, avail in rows]
     prod = btcusd(s, use_cache=False)
     head = f"Connected to Delta {ENV_LABEL[env]}. BTCUSD product id {prod['id']}, tick {prod['tick_size']}."

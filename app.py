@@ -1417,6 +1417,10 @@ with tab_set:
         if _d_from_env:
             st.caption("The Delta API key and secret come from the host environment variables "
                        "(DELTA_API_KEY, DELTA_API_SECRET). No entry is needed here.")
+        _kinfo = delta.key_info(S)
+        if _kinfo:
+            st.caption(_kinfo + " Compare this with the key in your Delta account (same start, same end, "
+                       "same lengths).")
     else:
         st.warning("The host environment variables DELTA_API_KEY and DELTA_API_SECRET are not set. "
                    "Add them on Voroa, or paste a key below as a fallback.")
