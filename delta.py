@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import time
 import urllib.parse
 
@@ -42,7 +43,13 @@ class DeltaError(Exception):
 # ------------------------------------------------------------------ settings helpers
 
 def _creds(s):
+    """API key, secret and account. Environment variables win when both are set (they survive deploys)."""
     s = s or {}
+    env_key = str(os.environ.get("DELTA_API_KEY") or "").strip()
+    env_secret = str(os.environ.get("DELTA_API_SECRET") or "").strip()
+    if env_key and env_secret:
+        env = "live" if str(os.environ.get("DELTA_ENV") or "demo").strip().lower() == "live" else "demo"
+        return env_key, env_secret, env
     key = str(s.get("delta_api_key") or "").strip()
     secret = str(s.get("delta_api_secret") or "").strip()
     env = "live" if str(s.get("delta_env") or "demo").strip().lower() == "live" else "demo"

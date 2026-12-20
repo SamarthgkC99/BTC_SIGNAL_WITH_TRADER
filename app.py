@@ -1324,11 +1324,14 @@ with tab_set:
                "at 1:1 and the stop move to the fee-safe price. It uses this server's internet address (see the "
                "internet address box above). Start with Demo (fake money). Keep the master switch OFF while "
                "you test the connection.")
+    _d_from_env = bool(str(os.environ.get("DELTA_API_KEY") or "").strip()
+                       and str(os.environ.get("DELTA_API_SECRET") or "").strip())
     if _dk_now and _ds_now:
-        st.success(f"Key saved: yes · account: {_denv_txt} · master switch: "
-                   f"{'ON' if S.get('delta_enabled') else 'OFF'}")
+        st.success(f"Key saved: yes{' (environment variables, permanent)' if _d_from_env else ''} · account: "
+                   f"{_denv_txt} · master switch: {'ON' if S.get('delta_enabled') else 'OFF'}")
     else:
-        st.info("No Delta key saved yet. Paste the demo API key and secret below.")
+        st.info("No Delta key saved yet. Paste the demo API key and secret below, or set them as environment "
+                "variables on Voroa (DELTA_API_KEY, DELTA_API_SECRET, DELTA_ENV) so they survive redeploys.")
     with st.form("delta_form"):
         dk_new = st.text_input("Delta API key", type="password",
                                placeholder="saved — leave empty to keep it" if _dk_now else "paste the API key")
