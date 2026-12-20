@@ -175,19 +175,19 @@ def _cid(uid, tag):
 
 # ------------------------------------------------------------------ account and product
 
-def test_connection(s):
-    """Check the saved key. Returns a short plain-text summary; raises DeltaError on failure."""
+def wallet_balances(s, timeout=10, try_other=True):
+    """(env, rows) where rows = [(asset_symbol, balance, available_balance)] with a non-zero amount."""
     key, secret, env = _creds(s)
     if not (key and secret):
         raise DeltaError("No Delta key found. Set DELTA_API_KEY and DELTA_API_SECRET on Voroa, or save the key on the page.")
     try:
-        wallets = _request(s, "GET", "/v2/wallet/balances")
+        wallets = _request(s, "GET", "/v2/wallet/balances", timeout=timeout)
     except DeltaError as exc:
-        if "signature" not in str(exc).lower():
+        if not try_other or "signature" not in str(exc).lower():
             raise
         other = "live" if env == "demo" else "demo"
         try:
-            _request(s, "GET", "/v2/wallet/balances", _env=other)
+            _request(s, "GET", "/v2/wallet/balances", timeout=timeout, _env=other)
         except DeltaError:
             raise exc
         raise DeltaError(
@@ -197,15 +197,22 @@ def test_connection(s):
             "then test again.")
     if isinstance(wallets, dict):
         wallets = wallets.get("result") or []
-    lines = []
+    rows = []
     for w in wallets or []:
         if not isinstance(w, dict):
             continue
-        sym = w.get("asset_symbol") or w.get("symbol") or ""
+        sym = str(w.get("asset_symbol") or w.get("symbol") or "")
         bal = _f(w.get("balance"))
         avail = _f(w.get("available_balance"))
         if abs(bal) > 1e-9 or abs(avail) > 1e-9:
-            lines.append(f"{sym}: {bal:,.4f} (available {avail:,.4f})")
+            rows.append((sym, bal, avail))
+    return env, rows
+
+
+def test_connection(s):
+    """Check the saved key. Returns a short plain-text summary; raises DeltaError on failure."""
+    env, rows = wallet_balances(s)
+    lines = [f"{sym}: {bal:,.4f} (available {avail:,.4f})" for sym, bal, avail in rows]
     prod = btcusd(s, use_cache=False)
     head = f"Connected to Delta {ENV_LABEL[env]}. BTCUSD product id {prod['id']}, tick {prod['tick_size']}."
     return head + "\nWallet: " + ("; ".join(lines) if lines else "no balance found on this account.")

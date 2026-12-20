@@ -721,6 +721,27 @@ def pnl_fragment():
             st.error(f"Storage read problem: {state_err}")
         st.caption(f"Storage: {STORE.backend()}" + (" — ⚠️ data is lost on restart; connect Upstash in Settings"
                    if not storemod.get_creds()[0] else ""))
+        # Delta account wallet balance, read live from Delta on every page load
+        _dk_w, _ds_w, _dw_env = delta._creds(S)
+        if _dk_w and _ds_w:
+            _dw_err, _dw_rows = None, []
+            try:
+                _dw_env, _dw_rows = delta.wallet_balances(S, timeout=6)
+            except delta.DeltaError as exc:
+                _dw_err = str(exc)
+            except Exception as exc:                            # noqa: BLE001
+                _dw_err = f"{type(exc).__name__}: {exc}"
+            st.markdown(f"**Delta wallet balance — {delta.ENV_LABEL[_dw_env]}**")
+            if _dw_err:
+                st.caption("⚠️ " + _dw_err)
+            elif not _dw_rows:
+                st.caption("No balance found on this Delta account.")
+            else:
+                _wcols = st.columns(min(len(_dw_rows), 4))
+                for _i, (_sym, _bal, _av) in enumerate(_dw_rows[:4]):
+                    _wcols[_i].metric(f"Delta {_sym} balance", f"{_bal:,.4f}",
+                                       f"available {_av:,.4f}", delta_color="off")
+            st.caption("Read live from Delta each time this page loads.")
         now_utc = pd.Timestamp.now(tz="UTC")
         if engine._in_window(S, now_utc):
             st.success("Trade window OPEN (" + ("Tue/Wed" if S.get("skip_thursday", True) else "Tue/Wed/Thu")
