@@ -164,6 +164,18 @@ def set_settings(**changes):
     read_key.clear()
 
 
+def _save_now(**changes):
+    """Save settings to the database right away and drop the cached copy."""
+    try:
+        current = engine.merge_settings(STORE.read("settings"))
+        current.update(changes)
+        STORE.write("settings", current)
+        read_key.clear()
+        return True
+    except Exception:                                           # noqa: BLE001
+        return False
+
+
 def ist_str(series):
     return series.dt.tz_convert(IST).dt.strftime("%Y-%m-%d %H:%M")
 
@@ -310,6 +322,10 @@ with st.sidebar:
                         min_spacing_atr=min_spacing_atr, forward_bars=forward_bars, cooldown_bars=cooldown_bars,
                         confirm_closes=confirm_closes, provider=provider, provider_fallback=provider_fallback,
                         rules_mode=rules_mode)
+    _sb_saved = engine.merge_settings(read_key("settings")[0])
+    _sb_diff = {k: v for k, v in study_values.items() if _sb_saved.get(k) != v}
+    if _sb_diff and _save_now(**_sb_diff):                       # auto-save every sidebar change
+        S.update(_sb_diff)
     if st.button("Apply these study settings + provider to the trader"):
         try:
             set_settings(**study_values)
@@ -1173,75 +1189,97 @@ with tab_set:
     st.caption("Tokens are never shown or logged. No exchange or trading credentials are ever needed — market data is public.")
 
     st.subheader("Demo trader settings")
-    with st.form("trade_settings"):
-        c1, c2 = st.columns(2)
-        lot_usd = c1.number_input("Lot size (USD notional) — other providers", 1.0, 100000.0,
-                                  float(S["lot_usd"]), 1.0)
-        size_lots = c2.number_input("Quantity (lots) — Delta BTCUSD, 1 lot = 0.001 BTC", 1, 100000,
-                                    int(S.get("size_lots", 1)), 1)
-        st.caption("Delta data trades the **lot quantity** above, the same way the Delta app takes a quantity: "
-                   "1 lot = 0.001 BTC (about $59 at $59,000), 10 lots = 0.01 BTC. The USD figure is used only by "
-                   "the other providers, and the fee follows whichever size is actually traded.")
-        initial_balance_inr = c2.number_input("Initial balance (₹, applies on account reset)", 1000.0, 1_000_000_000.0,
-                                              round(float(S["initial_balance"]) * INR, 0), 1000.0)
-        initial_balance = float(initial_balance_inr) / INR
-        fee_pct = c1.number_input("Fee per side (%) — simulated", 0.0, 1.0, float(S["fee_pct"]), 0.01)
-        usd_inr_set = c2.number_input("USD → INR rate (0 = use the auto-captured rate)", 0.0, 1000.0,
-                                      float(S.get("usd_inr", 0.0)), 0.01)
-        st.caption(f"The balance is stored as **${initial_balance:,.2f}** at ₹{INR:,.2f}/$ and shown in rupees "
-                   f"everywhere. A saved rate above is used instead of the live one, so the rupee figures stay put.")
-        max_hold_bars = st.number_input("Max holding candles (0 = hold until the 11pm close or the opposite signal)",
-                                        0, 500, int(S["max_hold_bars"]), 1)
-        max_window_trades = st.number_input("Max automatic window trades per IST day (Force/test has no limit)",
-                                            1, 50, int(engine.max_window_trades(S)), 1)
-        tp_rr = st.number_input("Final target for the rest of the lot (× the stop distance) — 1.5 means "
-                                "the rest runs to 1.5R after the 1:1 part is booked",
-                                0.5, 5.0, float(S.get("tp_rr", 1.5) or 1.5), 0.1)
-        partial_tp_pct = st.number_input("Close this % of the lot at the 1:1 target (0 = off; the stop of "
-                                         "the rest moves to a fee-safe price at or past the entry)",
-                                         0, 95, int(float(S.get("partial_tp_pct", 75.0) or 0)), 5)
-        min_profit_inr = st.number_input("Minimum profit to lock after fees (₹) — after the 75% close the stop "
-                                         "moves so the whole trade nets at least this, fees included (0 = break-even after fees)",
-                                         0.0, 100000.0, float(S.get("min_profit_after_fees_inr", 0.0) or 0.0), 5.0)
-        swing_lookback = st.number_input("Structure lookback (candles each side of a swing high/low)",
-                                         2, 50, int(S.get("swing_lookback", 10) or 10), 1)
-        entry_at_level = st.checkbox("Enter at the level candle instead of the signal (off by default) — the "
-                                     "trade then opens at the level price on the level's own side, at that "
-                                     "candle's close, and no signal is waited for",
-                                     value=bool(S.get("entry_at_level", False)))
-        skip_thursday = st.checkbox("Skip Thursday — trade only Tuesday and Wednesday (no new entries on Thursday)",
-                                    value=bool(S.get("skip_thursday", True)))
-        carry_in = st.checkbox("When the window opens, also use that day's newest signal from earlier "
-                               "(off by default: it chased an old level at the current price)",
-                               value=bool(S.get("carry_in_signal", False)))
-        force_hours_enabled = st.checkbox("Allow the Force trading hours buttons (Live P&L tab) — unlimited "
-                                          "automatic entries while a session runs",
-                                          value=bool(S.get("force_hours_enabled", True)))
-        st.caption("Entry timing: the trade opens at the **signal candle's close** — a strong close past the "
-                   "level, or a rejection at it — on the signal's own side. There is no gap filter: the entry "
-                   "is taken however far it is past its level. If you tick "
-                   "**Enter at the level candle**, a new level becomes the entry instead: the trade opens at the "
-                   "level price, on the level's origin side, at that candle's close, with no signal waited for. "
-                   "Every trade carries a stop at the previous structure (the nearest swing high above a SELL "
-                   "or swing low under a BUY). When the price reaches 1:1, 75% of the lot is closed there and "
-                   "the stop of the rest moves to the entry price; the rest runs to 1.5R (or your final target), "
-                   "the opposite signal, or 11:00pm IST, whichever comes first. "
-                   "One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
-                   "Thursday is skipped by default (Tue and Wed only). The old-signal carry-in at the window's "
-                   "first cycle is OFF by default (tick it to use the day's newest earlier signal at the current "
-                   "price). "
-                   "Start / Pause / Stop are on the Live P&L tab.")
-        origins = ["Both", "Bullish", "Bearish"]
-        allowed_origins = st.selectbox("Only trade levels with origin direction", origins,
-                                       index=origins.index(S["allowed_origins"]))
-        skip_inv = st.checkbox("Skip events that invalidate their level (breakout events)",
-                               value=bool(S["skip_invalidated_events"]))
-        allow_usd = st.checkbox("Allow trading on USD data (Delta perp, Coinbase, Kraken)",
-                                value=bool(S["allow_usd_fallback"]))
-        sleep_outside = st.checkbox("Let Render sleep outside the trade window (saves free hours; needs an outside "
-                                    "pinger scheduled for Tue–Thu evenings)", value=bool(S["sleep_outside_window"]))
-        use_sidebar = st.checkbox("Also save the current sidebar study settings for the trader", value=True)
-        saved = st.form_submit_button("Save settings")
+    c1, c2 = st.columns(2)
+    lot_usd = c1.number_input("Lot size (USD notional) — other providers", 1.0, 100000.0,
+                              float(S["lot_usd"]), 1.0)
+    size_lots = c2.number_input("Quantity (lots) — Delta BTCUSD, 1 lot = 0.001 BTC", 1, 100000,
+                                int(S.get("size_lots", 1)), 1)
+    st.caption("Delta data trades the **lot quantity** above, the same way the Delta app takes a quantity: "
+               "1 lot = 0.001 BTC (about $59 at $59,000), 10 lots = 0.01 BTC. The USD figure is used only by "
+               "the other providers, and the fee follows whichever size is actually traded.")
+    initial_balance_inr = c2.number_input("Initial balance (₹, applies on account reset)", 1000.0, 1_000_000_000.0,
+                                          round(float(S["initial_balance"]) * INR, 0), 1000.0)
+    initial_balance = float(initial_balance_inr) / INR
+    fee_pct = c1.number_input("Fee per side (%) — simulated", 0.0, 1.0, float(S["fee_pct"]), 0.01)
+    usd_inr_set = c2.number_input("USD → INR rate (0 = use the auto-captured rate)", 0.0, 1000.0,
+                                  float(S.get("usd_inr", 0.0)), 0.01)
+    st.caption(f"The balance is stored as **${initial_balance:,.2f}** at ₹{INR:,.2f}/$ and shown in rupees "
+               f"everywhere. A saved rate above is used instead of the live one, so the rupee figures stay put.")
+    max_hold_bars = st.number_input("Max holding candles (0 = hold until the 11pm close or the opposite signal)",
+                                    0, 500, int(S["max_hold_bars"]), 1)
+    max_window_trades = st.number_input("Max automatic window trades per IST day (Force/test has no limit)",
+                                        1, 50, int(engine.max_window_trades(S)), 1)
+    tp_rr = st.number_input("Final target for the rest of the lot (× the stop distance) — 1.5 means "
+                            "the rest runs to 1.5R after the 1:1 part is booked",
+                            0.5, 5.0, float(S.get("tp_rr", 1.5) or 1.5), 0.1)
+    partial_tp_pct = st.number_input("Close this % of the lot at the 1:1 target (0 = off; the stop of "
+                                     "the rest moves to a fee-safe price at or past the entry)",
+                                     0, 95, int(float(S.get("partial_tp_pct", 75.0) or 0)), 5)
+    min_profit_inr = st.number_input("Minimum profit to lock after fees (₹) — after the 75% close the stop "
+                                     "moves so the whole trade nets at least this, fees included (0 = break-even after fees)",
+                                     0.0, 100000.0, float(S.get("min_profit_after_fees_inr", 0.0) or 0.0), 5.0)
+    swing_lookback = st.number_input("Structure lookback (candles each side of a swing high/low)",
+                                     2, 50, int(S.get("swing_lookback", 10) or 10), 1)
+    entry_at_level = st.checkbox("Enter at the level candle instead of the signal (off by default) — the "
+                                 "trade then opens at the level price on the level's own side, at that "
+                                 "candle's close, and no signal is waited for",
+                                 value=bool(S.get("entry_at_level", False)))
+    skip_thursday = st.checkbox("Skip Thursday — trade only Tuesday and Wednesday (no new entries on Thursday)",
+                                value=bool(S.get("skip_thursday", True)))
+    carry_in = st.checkbox("When the window opens, also use that day's newest signal from earlier "
+                           "(off by default: it chased an old level at the current price)",
+                           value=bool(S.get("carry_in_signal", False)))
+    force_hours_enabled = st.checkbox("Allow the Force trading hours buttons (Live P&L tab) — unlimited "
+                                      "automatic entries while a session runs",
+                                      value=bool(S.get("force_hours_enabled", True)))
+    st.caption("Entry timing: the trade opens at the **signal candle's close** — a strong close past the "
+               "level, or a rejection at it — on the signal's own side. There is no gap filter: the entry "
+               "is taken however far it is past its level. If you tick "
+               "**Enter at the level candle**, a new level becomes the entry instead: the trade opens at the "
+               "level price, on the level's origin side, at that candle's close, with no signal waited for. "
+               "Every trade carries a stop at the previous structure (the nearest swing high above a SELL "
+               "or swing low under a BUY). When the price reaches 1:1, 75% of the lot is closed there and "
+               "the stop of the rest moves to the entry price; the rest runs to 1.5R (or your final target), "
+               "the opposite signal, or 11:00pm IST, whichever comes first. "
+               "One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
+               "Thursday is skipped by default (Tue and Wed only). The old-signal carry-in at the window's "
+               "first cycle is OFF by default (tick it to use the day's newest earlier signal at the current "
+               "price). "
+               "Start / Pause / Stop are on the Live P&L tab.")
+    origins = ["Both", "Bullish", "Bearish"]
+    allowed_origins = st.selectbox("Only trade levels with origin direction", origins,
+                                   index=origins.index(S["allowed_origins"]))
+    skip_inv = st.checkbox("Skip events that invalidate their level (breakout events)",
+                           value=bool(S["skip_invalidated_events"]))
+    allow_usd = st.checkbox("Allow trading on USD data (Delta perp, Coinbase, Kraken)",
+                            value=bool(S["allow_usd_fallback"]))
+    sleep_outside = st.checkbox("Let Render sleep outside the trade window (saves free hours; needs an outside "
+                                "pinger scheduled for Tue–Thu evenings)", value=bool(S["sleep_outside_window"]))
+    use_sidebar = st.checkbox("Also save the current sidebar study settings for the trader", value=True)
+    saved = st.button("Save settings")
+    _ts_new = dict(lot_usd=float(lot_usd), size_lots=int(size_lots), usd_inr=float(usd_inr_set),
+                   fee_pct=float(fee_pct), max_hold_bars=int(max_hold_bars),
+                   max_window_trades=int(max_window_trades), tp_rr=float(tp_rr),
+                   partial_tp_pct=float(partial_tp_pct), min_profit_after_fees_inr=float(min_profit_inr),
+                   swing_lookback=int(swing_lookback), entry_at_level=bool(entry_at_level),
+                   skip_thursday=bool(skip_thursday), carry_in_signal=bool(carry_in),
+                   force_hours_enabled=bool(force_hours_enabled), allowed_origins=allowed_origins,
+                   skip_invalidated_events=bool(skip_inv), allow_usd_fallback=bool(allow_usd),
+                   sleep_outside_window=bool(sleep_outside))
+    _ts_saved = engine.merge_settings(read_key("settings")[0])
+    _ts_diff = {}
+    for _k, _v in _ts_new.items():
+        _old = _ts_saved.get(_k)
+        if isinstance(_v, float):
+            if _old is None or abs(float(_old) - _v) > 0.005:
+                _ts_diff[_k] = _v
+        elif _old != _v:
+            _ts_diff[_k] = _v
+    if round(float(_ts_saved.get("initial_balance", 0)) * INR, 0) != round(float(initial_balance_inr), 0):
+        _ts_diff["initial_balance"] = float(initial_balance)
+    if _ts_diff and _save_now(**_ts_diff):                       # auto-save every change, no Save click needed
+        S.update(_ts_diff)
+        st.caption("Saved automatically.")
     if saved:
         try:
             new = engine.merge_settings(STORE.read("settings"))              # fresh copy, not the cached one
@@ -1326,21 +1364,39 @@ with tab_set:
                "you test the connection.")
     _d_from_env = bool(str(os.environ.get("DELTA_API_KEY") or "").strip()
                        and str(os.environ.get("DELTA_API_SECRET") or "").strip())
+    _denv_env_set = bool(str(os.environ.get("DELTA_ENV") or "").strip())
+    _dtest = S.get("delta_test") if isinstance(S.get("delta_test"), dict) else {}
     if _dk_now and _ds_now:
-        st.success(f"Key saved: yes{' (environment variables, permanent)' if _d_from_env else ''} · account: "
-                   f"{_denv_txt} · master switch: {'ON' if S.get('delta_enabled') else 'OFF'}")
+        _src_txt = "host environment variables (permanent)" if _d_from_env else "saved in the database"
+        st.success(f"Connection credentials: found — {_src_txt} · account: {_denv_txt} · "
+                   f"master switch: {'ON' if S.get('delta_enabled') else 'OFF'}")
+        if _d_from_env:
+            st.caption("The Delta API key and secret come from the host environment variables "
+                       "(DELTA_API_KEY, DELTA_API_SECRET). No entry is needed here.")
     else:
-        st.info("No Delta key saved yet. Paste the demo API key and secret below, or set them as environment "
-                "variables on Voroa (DELTA_API_KEY, DELTA_API_SECRET, DELTA_ENV) so they survive redeploys.")
-    _dk_ph = ("using environment variables — leave empty" if _d_from_env
-              else "saved — leave empty to keep it" if _dk_now else "paste the API key")
-    _ds_ph = ("using environment variables — leave empty" if _d_from_env
-              else "saved — leave empty to keep it" if _ds_now else "paste the API secret")
+        st.warning("The host environment variables DELTA_API_KEY and DELTA_API_SECRET are not set. "
+                   "Add them on Voroa, or paste a key below as a fallback.")
+    if _dtest.get("text"):
+        try:
+            _twhen = pd.Timestamp(_dtest.get("at")).tz_convert(IST).strftime("%d %b %Y %H:%M IST")
+        except Exception:                                       # noqa: BLE001
+            _twhen = str(_dtest.get("at") or "-")
+        st.caption(f"Last connection test ({_twhen}): " + ("✓ " if _dtest.get("ok") else "✗ ")
+                   + str(_dtest.get("text")))
+    _dk_ph = "saved — leave empty to keep it" if _dk_now else "paste the API key"
+    _ds_ph = "saved — leave empty to keep it" if _ds_now else "paste the API secret"
     with st.form("delta_form"):
-        dk_new = st.text_input("Delta API key", type="password", placeholder=_dk_ph)
-        ds_new = st.text_input("Delta API secret", type="password", placeholder=_ds_ph)
-        d_env_pick = st.selectbox("Delta account for this key", ["Demo (fake money)", "LIVE (real money)"],
-                                  index=1 if _denv_now == "live" else 0)
+        if _d_from_env:
+            dk_new, ds_new = "", ""                              # keys come from the host: hide the boxes
+        else:
+            dk_new = st.text_input("Delta API key", type="password", placeholder=_dk_ph)
+            ds_new = st.text_input("Delta API secret", type="password", placeholder=_ds_ph)
+        if _d_from_env and _denv_env_set:
+            d_env_pick = "LIVE (real money)" if _denv_now == "live" else "Demo (fake money)"
+            st.caption(f"Delta account: {_denv_txt} — set by the host variable DELTA_ENV.")
+        else:
+            d_env_pick = st.selectbox("Delta account for this key", ["Demo (fake money)", "LIVE (real money)"],
+                                      index=1 if _denv_now == "live" else 0)
         d_on = st.checkbox("Master switch: let Voroa send the orders to Delta by itself for new trades "
                            "(start with Demo)", value=bool(S.get("delta_enabled")))
         save_delta = st.form_submit_button("Save Delta settings")
@@ -1357,25 +1413,32 @@ with tab_set:
                 if not (_env_k and _env_s and not dk_new.strip()):    # keys from the environment stay there
                     cur["delta_api_key"] = cur_key
                     cur["delta_api_secret"] = cur_sec
-                cur["delta_env"] = "live" if d_env_pick.startswith("LIVE") else "demo"
+                if not (_d_from_env and _denv_env_set):
+                    cur["delta_env"] = "live" if d_env_pick.startswith("LIVE") else "demo"
                 if d_on and not cur.get("delta_enabled"):
                     cur["delta_enabled_at"] = pd.Timestamp.now(tz="UTC").isoformat()
                 cur["delta_enabled"] = bool(d_on)
                 STORE.write("settings", cur)
                 read_key.clear()
+                S.update(cur)
                 st.success("Delta settings saved. Master switch is " + ("ON." if d_on else "OFF."))
                 st.rerun()
         except Exception as exc:                                # noqa: BLE001
             st.error(f"Could not save the Delta settings: {type(exc).__name__}")
     db1, db2 = st.columns(2)
     if db1.button("Test Delta connection"):
+        _t_at = pd.Timestamp.now(tz="UTC").isoformat()
         try:
             cur = engine.merge_settings(STORE.read("settings"))
-            st.success(delta.test_connection(cur))
+            _t_msg = delta.test_connection(cur)
+            st.success(_t_msg)
+            _save_now(delta_test={"at": _t_at, "ok": True, "text": str(_t_msg)[:400]})
         except delta.DeltaError as exc:
             st.error(str(exc))
+            _save_now(delta_test={"at": _t_at, "ok": False, "text": str(exc)[:400]})
         except Exception as exc:                                # noqa: BLE001
             st.error(f"Delta test failed: {type(exc).__name__}: {exc}")
+            _save_now(delta_test={"at": _t_at, "ok": False, "text": f"{type(exc).__name__}: {exc}"[:400]})
     if db2.button("Remove the saved Delta key"):
         try:
             cur = engine.merge_settings(STORE.read("settings"))
@@ -1463,6 +1526,8 @@ with tab_set:
                 current["notify_telegram_chat"] = ", ".join(chat_list)
                 STORE.write("settings", current)
                 read_key.clear()
+                S["notify_telegram_token"] = tok_clean
+                S["notify_telegram_chat"] = ", ".join(chat_list)
                 st.success("Saved." + (f" A test message was sent to: {', '.join(tg_sent_to)}." if tg_sent_to
                                        else " Telegram messages are now off."))
                 if tg_failed:
