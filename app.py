@@ -1140,7 +1140,7 @@ with tab_set:
                 None: "Not connected: using a local file (lost on restart on free hosting)."}[origin])
     if origin == "env":
         host = (url_now or "").replace("https://", "").split(".")[0]
-        st.success(f"Connected via Render environment variables ✓ (database {host[:4]}…{host[-3:]}). "
+        st.success(f"Connected via environment variables ✓ (database {host[:4]}…{host[-3:]}). "
                    "Nothing to enter here.")
         if st.button("Test connection"):
             try:
@@ -1148,7 +1148,7 @@ with tab_set:
                 storemod.test_connection(_u, _t)
                 st.success("Connection works: a test write and read succeeded.")
             except Exception as exc:                            # noqa: BLE001
-                st.error(f"Connection failed: {type(exc).__name__}. Check the variables in Render.")
+                st.error(f"Connection failed: {type(exc).__name__}. Check the variables on your host.")
     else:
         with st.form("conn"):
             up_url = st.text_input("Upstash REST URL", placeholder="https://xxxx.upstash.io")
@@ -1332,11 +1332,13 @@ with tab_set:
     else:
         st.info("No Delta key saved yet. Paste the demo API key and secret below, or set them as environment "
                 "variables on Voroa (DELTA_API_KEY, DELTA_API_SECRET, DELTA_ENV) so they survive redeploys.")
+    _dk_ph = ("using environment variables — leave empty" if _d_from_env
+              else "saved — leave empty to keep it" if _dk_now else "paste the API key")
+    _ds_ph = ("using environment variables — leave empty" if _d_from_env
+              else "saved — leave empty to keep it" if _ds_now else "paste the API secret")
     with st.form("delta_form"):
-        dk_new = st.text_input("Delta API key", type="password",
-                               placeholder="saved — leave empty to keep it" if _dk_now else "paste the API key")
-        ds_new = st.text_input("Delta API secret", type="password",
-                               placeholder="saved — leave empty to keep it" if _ds_now else "paste the API secret")
+        dk_new = st.text_input("Delta API key", type="password", placeholder=_dk_ph)
+        ds_new = st.text_input("Delta API secret", type="password", placeholder=_ds_ph)
         d_env_pick = st.selectbox("Delta account for this key", ["Demo (fake money)", "LIVE (real money)"],
                                   index=1 if _denv_now == "live" else 0)
         d_on = st.checkbox("Master switch: let Voroa send the orders to Delta by itself for new trades "
@@ -1345,13 +1347,16 @@ with tab_set:
     if save_delta:
         try:
             cur = engine.merge_settings(STORE.read("settings"))
-            cur_key = dk_new.strip() or str(cur.get("delta_api_key") or "").strip()
-            cur_sec = ds_new.strip() or str(cur.get("delta_api_secret") or "").strip()
+            _env_k, _env_s, _ = delta._creds({})
+            cur_key = dk_new.strip() or _env_k or str(cur.get("delta_api_key") or "").strip()
+            cur_sec = ds_new.strip() or _env_s or str(cur.get("delta_api_secret") or "").strip()
             if not (cur_key and cur_sec):
-                st.error("Enter both the Delta API key and the API secret, then save.")
+                st.error("Enter both the Delta API key and the API secret, or set DELTA_API_KEY and "
+                         "DELTA_API_SECRET as environment variables, then save.")
             else:
-                cur["delta_api_key"] = cur_key
-                cur["delta_api_secret"] = cur_sec
+                if not (_env_k and _env_s and not dk_new.strip()):    # keys from the environment stay there
+                    cur["delta_api_key"] = cur_key
+                    cur["delta_api_secret"] = cur_sec
                 cur["delta_env"] = "live" if d_env_pick.startswith("LIVE") else "demo"
                 if d_on and not cur.get("delta_enabled"):
                     cur["delta_enabled_at"] = pd.Timestamp.now(tz="UTC").isoformat()
@@ -1374,13 +1379,19 @@ with tab_set:
     if db2.button("Remove the saved Delta key"):
         try:
             cur = engine.merge_settings(STORE.read("settings"))
-            cur["delta_api_key"] = ""
-            cur["delta_api_secret"] = ""
+            _env_k, _env_s, _ = delta._creds({})
+            if not (_env_k and _env_s):
+                cur["delta_api_key"] = ""
+                cur["delta_api_secret"] = ""
             cur["delta_enabled"] = False
             STORE.write("settings", cur)
             read_key.clear()
-            st.warning("The Delta key was removed and the master switch is OFF. Orders already open on Delta "
-                       "are not touched by this.")
+            if _env_k and _env_s:
+                st.warning("Master switch is OFF. The keys come from environment variables, so they stay. "
+                           "Remove DELTA_API_KEY and DELTA_API_SECRET on Voroa to delete them.")
+            else:
+                st.warning("The Delta key was removed and the master switch is OFF. Orders already open on Delta "
+                           "are not touched by this.")
             st.rerun()
         except Exception as exc:                                # noqa: BLE001
             st.error(f"Could not save: {type(exc).__name__}")

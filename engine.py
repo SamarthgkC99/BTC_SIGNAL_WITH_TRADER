@@ -45,6 +45,7 @@ Rules
     keep running. STOPPED = no new entries and open trades are closed at the latest price.
 Candles are processed in order, so a late or restarted worker never double-trades.
 """
+import os
 import traceback
 import uuid
 
@@ -1096,9 +1097,15 @@ def notify_changes(s, prior, state):
     if send is None:
         return 0
     rate = _usd_inr(s)
-    delta_on = bool(s.get("delta_enabled")) and bool(str(s.get("delta_api_key") or "").strip()) \
-        and bool(str(s.get("delta_api_secret") or "").strip())
-    delta_label = "LIVE (real money)" if str(s.get("delta_env") or "demo") == "live" else "Demo (fake money)"
+    _env_key = str(os.environ.get("DELTA_API_KEY") or "").strip()
+    _env_sec = str(os.environ.get("DELTA_API_SECRET") or "").strip()
+    _env_on = bool(_env_key and _env_sec)
+    _dkey = _env_key if _env_on else str(s.get("delta_api_key") or "").strip()
+    _dsec = _env_sec if _env_on else str(s.get("delta_api_secret") or "").strip()
+    _denv = (str(os.environ.get("DELTA_ENV") or "demo").strip().lower() if _env_on
+             else str(s.get("delta_env") or "demo"))
+    delta_on = bool(s.get("delta_enabled")) and bool(_dkey and _dsec)
+    delta_label = "LIVE (real money)" if _denv == "live" else "Demo (fake money)"
     sent = 0
     for t in state.get("trades", []):
         was = prior.get(t.get("uid") or t["id"])

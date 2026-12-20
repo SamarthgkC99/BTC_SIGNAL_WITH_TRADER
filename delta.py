@@ -162,7 +162,7 @@ def test_connection(s):
     """Check the saved key. Returns a short plain-text summary; raises DeltaError on failure."""
     key, secret, env = _creds(s)
     if not (key and secret):
-        raise DeltaError("Enter the Delta API key and the API secret first, then save.")
+        raise DeltaError("No Delta key found. Set DELTA_API_KEY and DELTA_API_SECRET on Voroa, or save the key on the page.")
     wallets = _request(s, "GET", "/v2/wallet/balances")
     if isinstance(wallets, dict):
         wallets = wallets.get("result") or []
