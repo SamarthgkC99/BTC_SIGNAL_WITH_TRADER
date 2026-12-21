@@ -1176,6 +1176,7 @@ def run_cycle(store):
     except Exception as exc:                              # storage unreachable: do nothing, do not overwrite
         print(f"[worker] storage read failed: {exc}", flush=True)
         return False
+    prev_candle = state.get("last_candle_time")
     prior = {t.get("uid") or t["id"]: (t.get("status"), bool(t.get("partial_done")))
              for t in (state.get("trades") or [])}
     try:
@@ -1188,28 +1189,43 @@ def run_cycle(store):
         state["last_error"] = f"{type(exc).__name__}: {exc}"
         state["last_run_utc"] = pd.Timestamp.now(tz="UTC").isoformat()
         print("[worker] cycle failed:\n" + traceback.format_exc(), flush=True)
-    # Remember the latest signal for status replies, and mark a newly picked signal for one message.
-    new_sig = None
+    # Remember the latest signal for status replies, and mark every new signal for one message.
+    new_sigs = []
+
+    def _sig_info(ev):
+        ev_side = int(side_for_event(ev) or 0)
+        ev_close = (pd.Timestamp(ev["event_close_time"]) if "event_close_time" in ev
+                    else pd.Timestamp(ev["event_time"]) + pd.Timedelta(minutes=INTERVAL_MIN[s["interval"]]))
+        return {"side": SIDE_LABEL.get(ev_side, "none"), "side_num": ev_side,
+                "level_id": int(ev.get("level_id") or 0),
+                "level_price": float(ev["level_price"]), "signal_time": ev_close.isoformat(),
+                "event_time": pd.Timestamp(ev["event_time"]).isoformat(),
+                "event_price": float(ev["event_price"]),
+                "key": f"{pd.Timestamp(ev['event_time']).isoformat()}|{ev_side}|{float(ev['level_price'])}"}
     try:
         ls_pick, _why_pick = pick_force_event(events, pd.Timestamp.now(tz=signals.IST).date())
         if ls_pick is None:
             state["last_signal"] = None
         else:
-            ls_side = int(side_for_event(ls_pick) or 0)
-            ls_close = (pd.Timestamp(ls_pick["event_close_time"]) if "event_close_time" in ls_pick
-                        else pd.Timestamp(ls_pick["event_time"]) + pd.Timedelta(minutes=INTERVAL_MIN[s["interval"]]))
-            info = {"side": SIDE_LABEL.get(ls_side, "none"), "side_num": ls_side,
-                    "level_id": int(ls_pick.get("level_id") or 0),
-                    "level_price": float(ls_pick["level_price"]),
-                    "signal_time": ls_close.isoformat(),
-                    "event_time": pd.Timestamp(ls_pick["event_time"]).isoformat(),
-                    "event_price": float(ls_pick["event_price"]),
-                    "key": f"{pd.Timestamp(ls_pick['event_time']).isoformat()}|{ls_side}|{float(ls_pick['level_price'])}"}
+            info = _sig_info(ls_pick)
             state["last_signal"] = info
-            if info["key"] != state.get("notify_last_signal_key"):
-                if state.get("notify_last_signal_key"):          # first run only sets the baseline
-                    new_sig = info
-                state["notify_last_signal_key"] = info["key"]
+        # Every signal made after the last processed candle, not only the newest one of the day.
+        if events is not None and len(events):
+            fresh_ev = events[pd.to_numeric(events["signal_side"], errors="coerce").fillna(0) != 0].copy()
+            if prev_candle:
+                fresh_ev = fresh_ev[pd.to_datetime(fresh_ev["event_time"], utc=True) > pd.Timestamp(prev_candle)]
+            sent_keys = list(state.get("notify_signal_keys") or [])
+            baseline = state.get("notify_last_signal_key") is None and not sent_keys
+            for _, ev in fresh_ev.sort_values("event_time").iterrows():
+                ev_info = _sig_info(ev)
+                if ev_info["key"] in sent_keys:
+                    continue
+                sent_keys.append(ev_info["key"])
+                if not baseline:                              # first run only sets the baseline
+                    new_sigs.append(ev_info)
+            state["notify_signal_keys"] = sent_keys[-50:]
+        if ls_pick is not None:
+            state["notify_last_signal_key"] = info["key"]
     except Exception as exc:                              # noqa: BLE001
         print(f"[notify] signal check failed: {type(exc).__name__}: {exc}", flush=True)
     try:
@@ -1224,12 +1240,13 @@ def run_cycle(store):
         notify_changes(s, prior, state)
     except Exception as exc:                              # noqa: BLE001 - never break the cycle for a message
         print(f"[notify] {type(exc).__name__}: {exc}", flush=True)
-    if new_sig is not None:
+    if new_sigs:
         try:
             send = _notifier(s)
             if send is not None:
-                title, body = signal_message(state, s, new_sig)
-                send(title, body, priority=5, tags=["bell"])
+                for new_sig in new_sigs:
+                    title, body = signal_message(state, s, new_sig)
+                    send(title, body, priority=5, tags=["bell"])
         except Exception as exc:                          # noqa: BLE001
             print(f"[notify] signal message failed: {type(exc).__name__}: {exc}", flush=True)
     return state["last_error"] is None

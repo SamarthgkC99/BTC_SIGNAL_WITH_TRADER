@@ -61,10 +61,20 @@ def fx_capturer():
         time.sleep(7200)
 
 
+def _candle_seen(store, expected_open):
+    """True when the saved state has already processed the candle that opened at `expected_open`."""
+    try:
+        seen = (store.read("state") or {}).get("last_candle_time")
+        return bool(seen) and pd.Timestamp(seen) >= pd.Timestamp(expected_open)
+    except Exception:                                         # noqa: BLE001 - keep the normal timing
+        return True
+
+
 def worker():
     """Run one cycle right after each candle closes (plus once at start-up)."""
     last_done, retries = None, 0
     last_read, settings = 0.0, None
+    ip_day = None
     while True:
         if settings is None or time.monotonic() - last_read >= 60:   # read settings once a minute
             try:
@@ -80,17 +90,39 @@ def worker():
         now = pd.Timestamp.now(tz="UTC")
         boundary = now.floor(f"{minutes}min")
         if last_done != boundary and now >= boundary + pd.Timedelta(seconds=4):
-            try:
-                providers.log_ip(STORE)
-            except Exception:                                  # noqa: BLE001
-                pass
-            ok = engine.run_cycle(STORE)
+            today_utc = pd.Timestamp.now(tz="UTC").date()
+            if today_utc != ip_day:                           # address lookup once a day, not every candle
+                ip_day = today_utc
+                try:
+                    providers.log_ip(STORE)
+                except Exception:                              # noqa: BLE001
+                    pass
+            # The candle that just closed opened `minutes` before this boundary.
+            expected = boundary - pd.Timedelta(minutes=minutes)
+            # Inside the trading window only: if Delta has not published the new closed candle yet,
+            # check again every 5 seconds, for at most 30 seconds after the close.
+            quick_until = (boundary + pd.Timedelta(seconds=30)
+                           if engine._in_window(settings or {}, boundary) else None)
+            ok, seen_new = True, False
+            while True:
+                ok = engine.run_cycle(STORE)
+                if ok and _candle_seen(STORE, expected):
+                    seen_new = True
+                    break
+                if ok:                                         # no new closed candle yet
+                    if quick_until is None or pd.Timestamp.now(tz="UTC") >= quick_until:
+                        break
+                    time.sleep(5)
+                    continue
+                retries += 1
+                if retries >= 6:                               # give up on this candle after ~6 tries
+                    break
+                time.sleep(5)
             try:
                 delta.sync(STORE)                             # mirror the paper trades on Delta when switched on
             except Exception as exc:                      # noqa: BLE001
                 print(f"[delta] {type(exc).__name__}: {exc}", flush=True)
-            retries = 0 if ok else retries + 1
-            if ok or retries >= 6:                                # give up on this candle after ~6 tries
+            if seen_new or ok or retries >= 6:                # done with this candle
                 last_done, retries = boundary, 0
         time.sleep(15)
 
