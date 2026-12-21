@@ -31,7 +31,27 @@ def start_streamlit():
     cmd = [sys.executable, "-m", "streamlit", "run", "app.py", "--server.port", port,
            "--server.address", "0.0.0.0", "--server.headless", "true",
            "--browser.gatherUsageStats", "false"]
-    return subprocess.Popen(cmd)
+    return subprocess.Popen(cmd), port
+
+
+def wait_for_streamlit(proc, port, timeout=150):
+    """Wait until the page answers before starting the background threads.
+
+    On the free instance (0.1 CPU) a worker cycle at the same moment as Streamlit's own
+    start-up can starve the page, so its health check fails.  The page gets the CPU first.
+    """
+    url = f"http://127.0.0.1:{port}/_stcore/health"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            if requests.get(url, timeout=2).status_code < 400:
+                return True
+        except Exception:                                         # noqa: BLE001
+            pass
+        time.sleep(2)
+    return False
 
 
 def pinger():
@@ -178,7 +198,11 @@ def telegram_bot():
 
 
 def main():
-    proc = start_streamlit()
+    proc, port = start_streamlit()
+    ready = wait_for_streamlit(proc, port)
+    if proc.poll() is not None:
+        sys.exit(proc.returncode or 1)
+    print(f"[start] page health: {'ok' if ready else 'not seen in time'}, starting background threads", flush=True)
     for target in (worker, pinger, fx_capturer, telegram_bot):
         threading.Thread(target=target, daemon=True).start()
 
