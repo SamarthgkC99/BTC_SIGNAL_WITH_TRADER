@@ -4,7 +4,6 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-import streamlit.components.v1 as components
 from streamlit_autorefresh import st_autorefresh
 
 import delta
@@ -135,8 +134,6 @@ h1, h2, h3, .stMarkdown h1, .stMarkdown h2, .stMarkdown h3 { color: #f5f5f7; }
 </style>""", unsafe_allow_html=True)
 
 STORE = storemod.Store()
-_CHART_COMPONENT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_component")
-saved_levels_chart = components.declare_component("saved_levels_chart", path=_CHART_COMPONENT_DIR)
 
 
 # ---------------------------------------------------------------- helpers
@@ -664,33 +661,6 @@ def levels_fragment():
 with tab_study:
     st.subheader("Historical price and candidate momentum-origin levels (IST)")
     st.caption("Live chart from TradingView (Delta Exchange India BTC perpetual). Tools are on the chart toolbar.")
-    # ---- Own chart with saved drawings (Upstash) - the TradingView chart below stays live too ----
-    st.subheader("Saved-levels chart (own chart)")
-    st.caption("Dark chart with live Delta price. Tap H-Line, Trend or Box to draw. Tap a drawing to select it; "
-               "tap the red X or Delete to remove that drawing. Drawings save to Upstash and load on every phone.")
-    try:
-        _own_bars = [[int(pd.Timestamp(_r["open_time"]).timestamp()), float(_r["open"]), float(_r["high"]),
-                      float(_r["low"]), float(_r["close"])] for _, _r in chart_df.tail(min(len(chart_df), 500)).iterrows()]
-    except Exception:                                           # noqa: BLE001
-        _own_bars = []
-    try:
-        _stored_drawings = STORE.read("drawings")
-        _chart_drawings = _stored_drawings if isinstance(_stored_drawings, list) else []
-    except Exception:                                           # noqa: BLE001
-        _chart_drawings = []
-    if st.session_state.get("saved_levels_show", True):
-        _chart_val = saved_levels_chart(candles=_own_bars, drawings=_chart_drawings,
-                                        height=380 if compact else 470, key="saved_levels_chart", default=None)
-        if isinstance(_chart_val, dict) and _chart_val.get("seq") and _chart_val.get("seq") != st.session_state.get("saved_levels_seq"):
-            st.session_state["saved_levels_seq"] = _chart_val.get("seq")
-            _new_drawings = _chart_val.get("drawings")
-            if isinstance(_new_drawings, list):
-                try:
-                    STORE.write("drawings", _new_drawings[:500])
-                    st.rerun()
-                except Exception as _draw_err:                   # noqa: BLE001
-                    st.warning(f"Could not save drawings to Upstash: {_draw_err}")
-    st.caption("TradingView chart below is still live (its drawings stay inside TradingView only).")
     tv_height = 380 if compact else 650
     tv_html = """
         <div class="tradingview-widget-container" style="height:TVHpx;width:100%;">
