@@ -76,6 +76,7 @@ DEFAULT_SETTINGS = dict(
     force_hours_enabled=True,         # the Force trading hours buttons (Live P&L tab)
     force_session_start=None,         # ISO UTC: when the running Force trading hours session started
         force_session_end=None,                 # ISO UTC: when it ends, its open trades are closed at the market
+    force_session_demo_only=False,          # True: this session sends orders to Delta Demo only (never LIVE)
     notify_topic="",                        # ntfy.sh topic: one phone message per trade open and close
     notify_telegram_token="",               # Telegram bot token (used instead of ntfy when both are set)
     notify_telegram_chat="",                # Telegram chat ID that receives the messages
@@ -291,6 +292,11 @@ def force_session_end(s, ts_utc=None):
 def in_force_hours(s, ts_utc=None):
     """True while a Force trading hours session is running."""
     return force_session_end(s, ts_utc) is not None
+
+
+def force_demo_only(s, ts_utc=None):
+    """True while the running Force trading hours session is set to Delta Demo only."""
+    return bool(s.get("force_session_demo_only", False)) and in_force_hours(s, ts_utc)
 
 
 def _in_window(s, ts):

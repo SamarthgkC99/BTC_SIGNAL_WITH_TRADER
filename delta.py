@@ -698,6 +698,8 @@ def _sync_trade(s, store, t, msgs):
     if not isinstance(d, dict):
         if status != "OPEN" or not enabled(s):
             return
+        if t.get("trigger") == "force-hours" and s.get("force_session_demo_only") and env != "demo":
+            return                                            # a Demo-only off-hours session never sends to LIVE
         en_at = s.get("delta_enabled_at")
         if not en_at or not t.get("entry_time"):
             return

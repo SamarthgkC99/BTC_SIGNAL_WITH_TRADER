@@ -773,7 +773,8 @@ def pnl_fragment():
         def lane_set(lane, status):
             try:
                 set_settings(**{f"{lane}_lane": status},
-                             **({"force_session_start": None, "force_session_end": None}
+                             **({"force_session_start": None, "force_session_end": None,
+                                 "force_session_demo_only": False}
                                 if status == "STOPPED" else {}))
                 note = f"{lane.capitalize()} trading is now {status}."
                 if status == "STOPPED":
@@ -921,6 +922,9 @@ def pnl_fragment():
         force_note = st.session_state.pop("force_note", None)
         if force_note:
             st.success(force_note)
+        force_err = st.session_state.pop("force_err", None)
+        if force_err:
+            st.error(force_err)
         f_start = pd.Timestamp(S["force_session_start"]) if S.get("force_session_start") else None
         f_end = engine.force_session_end(S, pd.Timestamp.now(tz="UTC"))
         if not force_allowed:
@@ -930,9 +934,14 @@ def pnl_fragment():
             f_used = len([t for t in state.get("trades", [])
                           if t.get("trigger") == "force-hours" and t.get("entry_time")
                           and engine.ist_date(t["entry_time"]) == pd.Timestamp.now(tz=IST).date()])
-            st.success(f"**FORCE HOURS ON** · started {f_start.tz_convert(IST).strftime('%H:%M')} IST · "
-                       f"ends {f_end.tz_convert(IST).strftime('%H:%M')} IST · {f_used} trade(s) this session "
-                       f"(no limit) · a position still open at the end is closed at the market.")
+            _demo_only_on = bool(S.get("force_session_demo_only"))
+            st.success(("**OFF-HOURS SESSION ON** · started " if _demo_only_on else "**FORCE HOURS ON** · started ")
+                       + f"{f_start.tz_convert(IST).strftime('%H:%M')} IST · "
+                       + ("no auto end — runs until you press ⏹ End" if _demo_only_on
+                          else f"ends {f_end.tz_convert(IST).strftime('%H:%M')} IST")
+                       + f" · {f_used} trade(s) this session (no limit) · a position still open at the end is closed "
+                         "at the market."
+                       + (" · Delta DEMO only (no LIVE orders)." if _demo_only_on else ""))
         else:
             st.caption("Off. Start a session and the trader takes today's signals automatically right now — outside "
                        "Tue–Thu 19:00–23:00 IST too. Entries are unlimited, and a trade still open when the session "
@@ -945,7 +954,8 @@ def pnl_fragment():
             base = f_end if (extend and f_end is not None) else now_s
             end = base + pd.Timedelta(minutes=int(minutes))
             try:
-                set_settings(force_session_start=start.isoformat(), force_session_end=end.isoformat())
+                set_settings(force_session_start=start.isoformat(), force_session_end=end.isoformat(),
+                             force_session_demo_only=(bool(S.get("force_session_demo_only")) if extend else False))
             except Exception as exc:                                    # noqa: BLE001
                 st.error(f"Could not save: {type(exc).__name__}")
                 return
@@ -959,10 +969,51 @@ def pnl_fragment():
             st.session_state["force_note"] = f"{note_txt} {text}"
             st.rerun()
 
+        def start_off_hours():
+            """One button for the whole non-trading time: runs until End is pressed, Delta Demo only."""
+            now_s = pd.Timestamp.now(tz="UTC")
+            end = now_s + pd.Timedelta(days=365)             # no auto stop: it runs until the End button is pressed
+            _k_off, _s_off, _env_off = delta._creds(S)
+            if not (_k_off and _s_off):
+                st.session_state["force_err"] = ("No Delta key found, so nothing can be placed on Delta Demo. "
+                                                 "Add the Demo key in Settings first.")
+                st.rerun()
+                return
+            if _env_off != "demo":
+                st.session_state["force_err"] = ("This button places orders on Delta Demo only. The Delta account is "
+                                                 "set to LIVE. Set it to Demo first, then press the button again.")
+                st.rerun()
+                return
+            if not S.get("delta_enabled"):
+                st.session_state["force_err"] = ("The Delta master switch is OFF, so nothing would be placed on Delta "
+                                                 "Demo. Turn the master switch ON in Settings, then press the button again.")
+                st.rerun()
+                return
+            try:
+                set_settings(force_session_start=now_s.isoformat(), force_session_end=end.isoformat(),
+                             force_session_demo_only=True, window_lane="RUNNING")
+            except Exception as exc:                                    # noqa: BLE001
+                st.error(f"Could not save: {type(exc).__name__}")
+                return
+            S.update({"force_session_start": now_s.isoformat(), "force_session_end": end.isoformat(),
+                      "force_session_demo_only": True, "window_lane": "RUNNING"})
+            read_key.clear()
+            kind, text = force_place(trigger="force-hours", session_end=end)
+            if kind == "success":
+                st.session_state["force_note"] = (
+                    "Off-hours session started. It runs until you press ⏹ End and places orders on Delta Demo "
+                    f"only. Window trading was set to RUNNING. {text}")
+            else:
+                st.session_state["force_err"] = (
+                    "Off-hours session started (runs until you press ⏹ End, Delta Demo only, window trading "
+                    f"RUNNING), but no trade was placed right now: {text} The trader will take the next valid "
+                    "signal by itself.")
+            st.rerun()
+
         def end_force():
             global state
             try:
-                set_settings(force_session_start=None, force_session_end=None)
+                set_settings(force_session_start=None, force_session_end=None, force_session_demo_only=False)
             except Exception as exc:                                    # noqa: BLE001
                 st.error(f"Could not save: {type(exc).__name__}")
                 return
@@ -984,6 +1035,12 @@ def pnl_fragment():
             st.rerun()
 
         if force_allowed:
+            if st.button("🌙 Trade all off-hours until you press End — Delta Demo only", key="force_off_hours",
+                         disabled=f_end is not None, type="primary",
+                         help="One press runs the trader through the whole non-trading time. It has no auto stop: it "
+                              "runs until you press End. It sets window trading to RUNNING and sends orders to "
+                              "Delta Demo only (never LIVE)."):
+                start_off_hours()
             q1, q2, q3, q4 = st.columns(4)
             for _col, _mins, _label in ((q1, 30, "Start 30 min"), (q2, 60, "Start 1 hour"),
                                         (q3, 120, "Start 2 hours"), (q4, 240, "Start 4 hours")):
@@ -991,9 +1048,10 @@ def pnl_fragment():
                                type="primary" if _mins == 60 else "secondary"):
                     start_force(_mins)
             x1, x2, x3 = st.columns(3)
-            if x1.button("＋30 min", key="force_ext_30", disabled=f_end is None):
+            _ext_off = f_end is None or bool(S.get("force_session_demo_only"))
+            if x1.button("＋30 min", key="force_ext_30", disabled=_ext_off):
                 start_force(30, extend=True)
-            if x2.button("＋1 hour", key="force_ext_60", disabled=f_end is None):
+            if x2.button("＋1 hour", key="force_ext_60", disabled=_ext_off):
                 start_force(60, extend=True)
             if x3.button("⏹ End force hours now", key="force_end", disabled=f_end is None):
                 end_force()
