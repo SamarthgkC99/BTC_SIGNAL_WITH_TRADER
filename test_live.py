@@ -139,9 +139,34 @@ engine._consider(st_rep, S, mk("Bearish", "Strong close above level (candidate)"
 st_rep["trades"][0].update(status="CLOSED", exit_reason="REVERSED", exit_time=BASE.isoformat(), exit_price=58800.0)
 engine._consider(st_rep, S, mk("Bearish", "Bearish rejection (candidate)", 1, minutes_ago=1),
                  BASE, IV, "test", quote)
-chk("the same direction may be traded again after the last trade closed",
+chk("the same direction may be traded again after the last trade closed, on another new level",
     len(st_rep["trades"]) == 2 and st_rep["trades"][-1]["status"] == "OPEN",
     st_rep["signals"][-1]["action"])
+
+# a level that already gave a closed trade is finished: wait for a signal from another new level
+st_same = engine.new_state(S)
+same_lv = mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=6)
+engine._consider(st_same, S, same_lv, BASE, IV, "test", quote)
+st_same["trades"][0].update(status="CLOSED", exit_reason="STOP", exit_time=BASE.isoformat(), exit_price=58800.0)
+same_lv2 = dict(same_lv, event_time=BASE - 5 * IV, pattern="Bearish rejection (candidate)")
+engine._consider(st_same, S, same_lv2, BASE, IV, "test", quote)
+chk("a second signal from the same level after its trade closed is skipped",
+    len(st_same["trades"]) == 1 and "another new level" in st_same["signals"][-1]["action"],
+    st_same["signals"][-1]["action"])
+engine._consider(st_same, S, mk("Bearish", "Bearish rejection (candidate)", 1, minutes_ago=1),
+                 BASE, IV, "test", quote)
+chk("a signal from another new level is traded after the old level's trade closed",
+    len(st_same["trades"]) == 2 and st_same["trades"][-1]["status"] == "OPEN",
+    st_same["signals"][-1]["action"])
+st_keep = engine.new_state(S)
+engine._consider(st_keep, S, mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=6),
+                 BASE, IV, "test", quote)
+engine._consider(st_keep, S, mk("Bullish", "Strong close below level (candidate)", -1, minutes_ago=5),
+                 BASE, IV, "test", quote)
+chk("an opposite signal from the same level still flips the open trade",
+    len([t for t in st_keep["trades"] if t["status"] == "OPEN"]) == 1
+    and st_keep["trades"][-1]["side"] == "SELL",
+    st_keep["signals"][-1]["action"])
 
 st_one = engine.new_state(S)
 engine._consider(st_one, S, mk("Bearish", "Strong close above level (candidate)", 1, minutes_ago=8),
@@ -243,7 +268,7 @@ st_unlim = engine.new_state(S_unlim)
 for n, side in enumerate((1, -1, 1, -1, 1, -1)):
     pattern = ("Strong close above level (candidate)" if side > 0
                else "Strong close below level (candidate)")
-    engine._consider(st_unlim, S_unlim, mk("Bullish", pattern, side, minutes_ago=30 - 4 * n), BASE, IV, "test", quote)
+    engine._consider(st_unlim, S_unlim, mk("Bullish", pattern, side, minutes_ago=20 - 4 * n), BASE, IV, "test", quote)
 chk("with 0, six automatic window trades in one IST day are allowed",
     len(st_unlim["trades"]) == 6, len(st_unlim["trades"]))
 

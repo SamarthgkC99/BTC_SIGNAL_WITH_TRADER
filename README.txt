@@ -35,9 +35,10 @@ Trading rules (all editable in Settings)
   * Today's levels only. The trader enters only on a level from the current IST day, in the
     window and in the Force button alike. A restart, a catch-up or a carry-in can no longer
     carry yesterday's signal into today: rows from earlier days are history. A restart still
-    cannot trade the same signal twice, a same-direction signal after the previous trade closed
-    is a normal new trade, and while a position of that direction is still open it is simply
-    kept (one position at a time).
+    cannot trade the same signal twice. A level that already gave a trade that is now closed is
+    finished: the trader waits for a signal from another new level. While a trade of that
+    direction is still open it is simply kept (one position at a time), and an opposite signal
+    flips it.
   * Today's newest signal, both sides. The Force button first drops every level made on an
     earlier day, then takes the newest SIGNAL by signal (world) time, whatever side the direction
     rule gives - a strong close trades its pattern's side and a rejection its level's origin - so

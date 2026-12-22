@@ -14,9 +14,9 @@ Rules
   * Today's levels only. The trader enters only on a level that was MADE on the current IST day
     (the level's own candle), so a level from an earlier day never trades however fresh its signal
     looks, and a restart, a catch-up or a carry-in cannot carry yesterday's level into today (once per
-    signal event, so a restart cannot trade the same one twice). The same direction can be
-    traded again on a new signal; while that position is still open the single position is
-    simply kept.
+    signal event, so a restart cannot trade the same one twice). A level that already gave a trade
+    that is now closed is finished: the trader waits for a signal from another new level. While a
+    position is still open the single position is kept, and an opposite signal flips it.
   * Two automatic window trades per IST day. Entries the worker places are capped at two per IST
     date (flips included). The Force button is the unlimited test lane: it is not counted and
     never capped.
@@ -549,13 +549,34 @@ def close_counter_origin(state, price, exit_time_iso, closed=None):
     return n
 
 
+def level_trade_closed(state, level_time_iso):
+    """True when a trade from this level was already opened and is now closed."""
+    if not level_time_iso:
+        return False
+    try:
+        key = pd.Timestamp(level_time_iso).isoformat()
+    except Exception:                                     # noqa: BLE001
+        return False
+    for t in state.get("trades", []):
+        lt = t.get("level_time")
+        if not lt or t.get("status") == "OPEN":
+            continue
+        try:
+            if pd.Timestamp(lt).isoformat() == key:
+                return True
+        except Exception:                                 # noqa: BLE001
+            continue
+    return False
+
+
 def block_reason(state, s, origin, invalidated, level_time_iso, quote, side=None, lane="window", pattern=None):
     """Trader rules, shared by automatic entries and by the Force-trade button.
 
     The origin filter, the direction rule, the level-invalidated filter, the data-currency rule
     and one-position-at-a-time always apply. There is no signal-freshness rule and no
-    repeat-direction rule: a same-direction signal with no position open is a normal trade again.
-    A rejection must be traded on its level's origin side; a strong close follows its pattern.
+    repeat-direction rule: a same-direction signal on another new level with no position open is
+    a normal trade again. A rejection must be traded on its level's origin side; a strong close
+    follows its pattern.
     """
     if side is not None and side == 0:
         return "this signal has no trade direction, so no side can be traded"
@@ -724,6 +745,9 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
     elif not in_win and not allow_any_window and not forced:
         reason = ("outside the Tue-Thu 19:00-23:00 IST trading window (start Force trading hours to "
                   "trade right now)")
+    elif level_trade_closed(state, level_iso):
+        reason = ("this level already gave a trade and it is closed; the trader waits for a signal "
+                  "from another new level")
     elif s["window_lane"] != "RUNNING":
         reason = f"trading is {s['window_lane'].lower()}"
     elif cap and used_today >= cap and not forced:
