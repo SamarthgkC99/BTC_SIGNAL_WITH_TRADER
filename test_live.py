@@ -236,6 +236,17 @@ chk("the fifth is refused with the default cap",
     len(st_four["trades"]) == 4 and "4 automatic window trades" in st_four["signals"][-1]["action"],
     st_four["signals"][-1]["action"])
 
+S_unlim = dict(S, max_window_trades=0)
+chk("0 in the daily window trades box means unlimited", engine.max_window_trades(S_unlim) == 0,
+    engine.max_window_trades(S_unlim))
+st_unlim = engine.new_state(S_unlim)
+for n, side in enumerate((1, -1, 1, -1, 1, -1)):
+    pattern = ("Strong close above level (candidate)" if side > 0
+               else "Strong close below level (candidate)")
+    engine._consider(st_unlim, S_unlim, mk("Bullish", pattern, side, minutes_ago=30 - 4 * n), BASE, IV, "test", quote)
+chk("with 0, six automatic window trades in one IST day are allowed",
+    len(st_unlim["trades"]) == 6, len(st_unlim["trades"]))
+
 # ---------------------------------------------------------------- carry-in at the window's first cycle
 NOW_T = pd.Timestamp("2026-11-24T14:00:00Z")         # Tue 19:30 IST, window just opened
 

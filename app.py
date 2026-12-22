@@ -515,9 +515,10 @@ def study_fragment():
                 f"with no strong close or rejection is marked '⚠️ not a signal (no pattern)', its trade column "
                 f"is empty, and it cannot open a trade - the side and the entry only exist once a pattern fires. "
                 f"It is {engine.signal_age(_pk, closed['open_time'].iloc[-1], iv_td)} candle(s) old. Only "
-                f"TODAY's levels are traded (window trades and Force alike), up to "
-                f"{engine.max_window_trades(S)} automatic window trades per IST day; a row from an earlier day "
-                f"never opens anything.")
+                f"TODAY's levels are traded (window trades and Force alike), "
+                + (f"up to {engine.max_window_trades(S)} automatic window trades per IST day; "
+                   if engine.max_window_trades(S) else "with no daily limit on automatic window trades; ")
+                + "a row from an earlier day never opens anything.")
         show_df(view)
         st.download_button("Download event-study CSV (IST)", data=view.to_csv(index=False).encode("utf-8"),
                            file_name="btc_momentum_level_events_ist.csv", mime="text/csv")
@@ -813,7 +814,8 @@ def pnl_fragment():
                        "and save free instance hours. If it stays awake, an outside pinger (cron-job.org) is still calling it.")
         st.caption("Start = new window trades allowed (and the newest in-window signal is taken, however old) · Pause = no new "
                    "trades, the open one runs on, app stays awake · Stop = no new trades, open trade closed at the live price. "
-                   f"Automatic entries are capped at {engine.max_window_trades(S)} per IST day"
+                   + (f"Automatic entries are capped at {engine.max_window_trades(S)} per IST day"
+                      if engine.max_window_trades(S) else "Automatic entries have no daily limit")
                    + (", and the day's newest signal is carried into the window when it opens."
                       if S.get("carry_in_signal", False) else ".")
                    + (" Thursday is skipped (Tue and Wed only)." if S.get("skip_thursday", True) else ""))
@@ -1102,8 +1104,10 @@ def pnl_fragment():
                 ls = dd.iloc[-1]
                 ago_c = engine.signal_age(ls, closed["open_time"].iloc[-1], pd.Timedelta(minutes=iv_min))
                 used_today = engine.auto_trades_on(state, pd.Timestamp.now(tz=IST).date())
-                rows.append(("Window trades today", "✅" if used_today < engine.max_window_trades(S) else "❌ BLOCKS",
-                             f"{used_today} of {engine.max_window_trades(S)} automatic window trades used today (IST) · "
+                _cap_w = engine.max_window_trades(S)
+                rows.append(("Window trades today", "✅" if (not _cap_w or used_today < _cap_w) else "❌ BLOCKS",
+                             (f"{used_today} of {_cap_w} automatic window trades used today (IST) · " if _cap_w else
+                              f"{used_today} automatic window trades used today (IST) · no daily limit · ") +
                              f"Force/test trades are not counted and have no daily limit · today's levels only: the "
                              f"newest signal from today is traded ({ago_c} candle(s) now) and a signal from an earlier "
                              f"day never enters; both BUY and SELL are taken"))
@@ -1143,7 +1147,8 @@ def pnl_fragment():
             st.dataframe(pd.DataFrame(rows, columns=["Check", "Result", "Detail"]), width="stretch", hide_index=True)
             st.caption("Read-only: this panel never places trades. A ❌ BLOCKS line is the reason the trader skips the "
                    "newest signal — the Force button is blocked by the same lines, except the trading window, which your "
-                   f"click overrides, and the {engine.max_window_trades(S)}-per-day cap, which does not apply to it.")
+                   f"click overrides, and the {engine.max_window_trades(S)}-per-day cap"
+                   f"{'' if engine.max_window_trades(S) else ' (now unlimited)'}, which does not apply to it.")
         st.caption("A forced trade shows the trigger 'manual'; a worker trade shows 'auto' or 'startup'. "
                    "Force trade places one trade immediately at the live price. Your click is the consent for one rule "
                    "only — the Tue–Thu 19:00–23:00 IST trading hours — so it trades outside the window too, and that "
@@ -1306,8 +1311,8 @@ with tab_set:
                f"everywhere. A saved rate above is used instead of the live one, so the rupee figures stay put.")
     max_hold_bars = st.number_input("Max holding candles (0 = hold until the 11pm close or the opposite signal)",
                                     0, 500, int(S["max_hold_bars"]), 1)
-    max_window_trades = st.number_input("Max automatic window trades per IST day (Force/test has no limit)",
-                                        1, 50, int(engine.max_window_trades(S)), 1)
+    max_window_trades = st.number_input("Max automatic window trades per IST day (0 = unlimited; Force/test has no limit)",
+                                        0, 50, int(engine.max_window_trades(S)), 1)
     tp_rr = st.number_input("Final target for the rest of the lot (× the stop distance) — 1.5 means "
                             "the rest runs to 1.5R after the 1:1 part is booked",
                             0.5, 5.0, float(S.get("tp_rr", 1.5) or 1.5), 0.1)

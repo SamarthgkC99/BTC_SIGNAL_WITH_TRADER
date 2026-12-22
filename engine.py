@@ -65,7 +65,7 @@ DEFAULT_SETTINGS = dict(
     interval="5m", bars=500, atr_period=14, impulse_atr=1.2, wick_body_ratio=1.5,
     close_edge_pct=70, min_spacing_atr=1.0, forward_bars=6, cooldown_bars=6, confirm_closes=3,
     rules_mode="Improved (fixes)",
-    max_window_trades=4,              # automatic window entries per IST day; Force/test is unlimited
+    max_window_trades=4,              # automatic window entries per IST day; 0 = unlimited; Force/test is unlimited
     tp_rr=1.5,                        # final target distance = this multiple of the stop distance (1.5 = 1.5R)
     partial_tp_pct=75.0,              # % of the lot closed at the 1:1 target; 0 = off, the rest runs to tp_rr
     min_profit_after_fees_inr=0.0,    # after the 1:1 part, move the stop so the whole trade nets at least this (₹) after fees
@@ -402,11 +402,12 @@ def level_made_today(ev, ref_ts):
 
 
 def max_window_trades(s):
-    """The day's automatic window-entry limit from the settings (Force/test is never capped)."""
+    """The day's automatic window-entry limit from the settings. 0 = unlimited. Force/test is never capped."""
     try:
-        return max(1, int(s.get("max_window_trades", MAX_WINDOW_TRADES_PER_DAY)))
+        n = int(s.get("max_window_trades", MAX_WINDOW_TRADES_PER_DAY))
     except (TypeError, ValueError):
         return MAX_WINDOW_TRADES_PER_DAY
+    return 0 if n <= 0 else n
 
 
 def ist_date(ts):
@@ -725,7 +726,7 @@ def _consider(state, s, ev, latest_open, iv, source, quote, closed=None, entry_o
                   "trade right now)")
     elif s["window_lane"] != "RUNNING":
         reason = f"trading is {s['window_lane'].lower()}"
-    elif used_today >= cap and not forced:
+    elif cap and used_today >= cap and not forced:
         reason = (f"the day's {cap} automatic window trades are already used "
                   f"(a Force/test trade still works)")
     else:
@@ -790,7 +791,7 @@ def _level_entries(state, s, levels, closed, latest_open, last_seen, iv, source,
         side = side_from_origin(lv.get("direction"))
         if not side:
             continue
-        if auto_trades_on(state, ist_date(entry_time)) >= cap and not forced:
+        if cap and auto_trades_on(state, ist_date(entry_time)) >= cap and not forced:
             continue
         price = float(lv["price"])
         stop_px, target_px = stop_and_target(closed, price, t, side, s)
