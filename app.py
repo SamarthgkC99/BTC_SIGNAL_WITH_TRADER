@@ -933,9 +933,7 @@ def pnl_fragment():
             st.info("Force trading hours are switched off. Tick **Allow the Force trading hours buttons** in"
                     " Settings to use them.")
         elif f_end is not None:
-            f_used = len([t for t in state.get("trades", [])
-                          if t.get("trigger") == "force-hours" and t.get("entry_time")
-                          and engine.ist_date(t["entry_time"]) == pd.Timestamp.now(tz=IST).date()])
+            f_used = len(engine.force_session_trades(state, S.get("force_session_start")))
             _demo_only_on = bool(S.get("force_session_demo_only"))
             st.success(("**OFF-HOURS SESSION ON** · started " if _demo_only_on else "**FORCE HOURS ON** · started ")
                        + f"{f_start.tz_convert(IST).strftime('%H:%M')} IST · "

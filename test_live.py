@@ -241,6 +241,24 @@ chk("a forced trade does not use up the cap",
     engine.auto_trades_on(st_force, engine.ist_date(BASE)) == 2,
     engine.auto_trades_on(st_force, engine.ist_date(BASE)))
 
+# ---------------------------------------------------------------- off-hours session count (from the session start)
+_sess_start = "2026-12-22T02:48:00+00:00"             # 08:18 IST
+st_sess = {"trades": [
+    {"entry_time": "2026-12-22T01:40:00+00:00", "trigger": "force-hours"},   # 07:10 IST: earlier session
+    {"entry_time": "2026-12-21T20:00:00+00:00", "trigger": "force-hours"},   # 01:30 IST: earlier session
+    {"entry_time": "2026-12-22T02:48:00+00:00", "trigger": "force-hours"},   # the session start itself
+    {"entry_time": "2026-12-22T10:00:00+00:00", "trigger": "manual"},        # Force button during the session
+    {"entry_time": "2026-12-22T14:10:00+00:00", "trigger": "auto"},          # 19:40 IST evening window
+    {"entry_time": "2026-12-23T03:00:00+00:00", "trigger": "force-hours"},   # after midnight IST
+]}
+chk("the session count includes every trade from the session start, whatever opened it, across midnight",
+    len(engine.force_session_trades(st_sess, _sess_start)) == 4,
+    len(engine.force_session_trades(st_sess, _sess_start)))
+chk("trades from before the session start are not counted",
+    all(pd.Timestamp(t["entry_time"]) >= pd.Timestamp(_sess_start)
+        for t in engine.force_session_trades(st_sess, _sess_start)))
+chk("a session without a start time counts no trades", not engine.force_session_trades(st_sess, None))
+
 next_base = BASE + pd.Timedelta(days=1)              # Wed 20:45 IST
 st_next = engine.new_state(S_cap)
 st_next["trades"] = [dict(t) for t in st_cap["trades"]]

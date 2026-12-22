@@ -295,6 +295,37 @@ def in_force_hours(s, ts_utc=None):
     return force_session_end(s, ts_utc) is not None
 
 
+def force_session_trades(state, start_iso):
+    """Trades opened while a Force / off-hours session has been running.
+
+    Counts every trade whose entry time is at or after the session start time (UTC ISO),
+    whatever opened it: automatic entries, the Force button, or the real evening window.
+    It is not tied to the IST calendar date, so a session that crosses midnight keeps counting.
+    """
+    if not start_iso:
+        return []
+    try:
+        start = pd.Timestamp(start_iso)
+    except Exception:                                  # noqa: BLE001 - an unreadable start counts nothing
+        return []
+    if start.tzinfo is None:
+        start = start.tz_localize("UTC")
+    out = []
+    for t in state.get("trades", []):
+        et = t.get("entry_time")
+        if not et:
+            continue
+        try:
+            ts = pd.Timestamp(et)
+        except Exception:                              # noqa: BLE001
+            continue
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        if ts >= start:
+            out.append(t)
+    return out
+
+
 def force_demo_only(s, ts_utc=None):
     """True while the running Force trading hours session is set to Delta Demo only."""
     return bool(s.get("force_session_demo_only", False)) and in_force_hours(s, ts_utc)
