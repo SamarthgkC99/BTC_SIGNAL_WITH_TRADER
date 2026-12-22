@@ -53,6 +53,12 @@ Trading rules (all editable in Settings)
   * No old-signal carry-in (default OFF). The window's first cycle no longer takes a signal
     from before 19:00 at the current price. Only a signal that closes inside the window is
     traded. Tick "carry-in" in Settings to turn the old behaviour back on.
+  * Stop at the previous structure (fixed 22 Dec 2026). The stop is the extreme of the last N
+    candles up to and including the signal candle (N = 'Previous structure lookback', default
+    10 candles = 50 minutes): the LOWEST low for a BUY, the HIGHEST high for a SELL. Before this,
+    the stop used the last swing low/high that needed 10 candles on each side to be confirmed, so
+    it could be a stale 50-minute-old swing only a few dollars from the entry (trade #3 on
+    22 Dec: BUY 44,860, stop 44,833.50, stopped in 1 candle, then price went to 45,500+).
   * Partial target at 1:1 (default ON, 75%). When the price reaches the 1:1 distance (the same
     as the stop), 75% of the lot is closed there and that profit is booked; the stop of the
     rest moves to the entry price and the rest runs to the final target `tp_rr` (default 1.5R,
@@ -108,11 +114,11 @@ Trading rules (all editable in Settings)
     the Force button). Lot $20 notional, initial balance $5,000. On Delta Exchange India data
     (BTCUSD perpetual) the trade is sized by a lot quantity instead, the same as the exchange's
     own quantity box: 1 lot = 0.001 BTC (about $59 at $59,000), 10 lots = 0.01 BTC. The simulated
-    fee and P&L use that real notional. Other providers keep the USD-notional size. There is no stop-loss, no
-    take-profit and no moving-average exit: a position is held until the opposite signal (a flip,
-    reason REVERSED), the 23:00 IST close (WINDOW_END), the end of a Force trading hours session
+    fee and P&L use that real notional. Other providers keep the USD-notional size. A trade ends
+    at its previous-structure stop (STOP), the final 1.5R target (TARGET), the opposite signal
+    (REVERSED), the 23:00 IST close (WINDOW_END), the end of a Force trading hours session
     (FORCE_END), a manual Stop (STOPPED), or the optional time exit (Max holding candles, default
-    none). Fees default 0 (simulated setting).
+    none). No moving-average exit. Fees default 0 (simulated setting).
   * Start now = trade now. On startup, or when Start is pressed, the trader takes the newest
     signal if its own candle closed inside the trading window, however old it is, and it passes
     the rules (the day's cap included). It never replays older history, and a restart

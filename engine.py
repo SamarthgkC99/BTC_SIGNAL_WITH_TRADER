@@ -24,12 +24,13 @@ Rules
     signal's price, win or lose (exit reason REVERSED), and opens the other side.
   * Entry at the signal candle's close (or at the live price for a startup catch-up and
     the Force button). Fixed notional per trade (lot_usd). The stop-loss is the previous structure:
-    the nearest confirmed swing high above a SELL (or swing low under a BUY) formed before the entry
-    candle. The target sits the same distance from the entry, so the trade risks 1 to make 1
-    (Settings: target multiple, default 1.0). A trade ends at that stop (STOP), that target
-    (TARGET), the opposite signal (REVERSED), the 23:00 IST close (WINDOW_END), the end of a Force
-    trading hours session (FORCE_END), a manual Stop (STOPPED), or the optional max_hold_bars time
-    exit. No moving average is used for exits.
+    the lowest low of the last `swing_lookback` candles up to and including the entry candle for a
+    BUY, and the highest high of those candles for a SELL. At 1:1 the 75% part is closed, the stop
+    of the rest moves to the entry (fee-safe), and the rest runs to the final target `tp_rr`
+    (default 1.5R). A trade ends at that stop (STOP), a final target (TARGET), the opposite signal
+    (REVERSED), the 23:00 IST close (WINDOW_END), the end of a Force trading hours session
+    (FORCE_END), a manual Stop (STOPPED), or the optional max_hold_bars time exit. No moving
+    average is used for exits.
   * Every window trade is closed at 23:00 IST, profit or loss, if still open.
   * The Force button is a manual test entry: your click is the consent for the trading hours
     only, so it may trade outside the window (and such a trade has no 23:00 close). Every other
@@ -69,7 +70,7 @@ DEFAULT_SETTINGS = dict(
     tp_rr=1.5,                        # final target distance = this multiple of the stop distance (1.5 = 1.5R)
     partial_tp_pct=75.0,              # % of the lot closed at the 1:1 target; 0 = off, the rest runs to tp_rr
     min_profit_after_fees_inr=0.0,    # after the 1:1 part, move the stop so the whole trade nets at least this (₹) after fees
-    swing_lookback=10,                # candles each side that confirm a swing high/low (the structure)
+    swing_lookback=10,                # previous structure for the stop: candles back from the entry candle (lowest low / highest high)
     skip_thursday=True,               # trade only Tuesday and Wednesday (no new entries on Thursday)
     carry_in_signal=False,            # use that day's newest signal from before 19:00 at the window's first cycle
     entry_at_level=False,             # OFF: enter at the signal candle (the strong close / rejection). True = enter at the level candle itself
@@ -477,7 +478,7 @@ def manual_entry_reason(state, s, ev, side, latest_open, iv, quote):
                         pd.Timestamp(ev["level_time"]).isoformat(), quote, side, "window", pattern=ev.get("pattern"))
 
 
-RULES_BUILD = "signal-candle entry + structure stop + 75% at 1:1, rest to 1.5R, no gap filter v33 2026-12-17"   # shown on the page so you can confirm which build is live
+RULES_BUILD = "signal-candle entry + previous-structure stop (lowest low / highest high) + 75% at 1:1, rest to 1.5R, no gap filter v34 2026-12-22"   # shown on the page so you can confirm which build is live
 
 
 def open_in_lane(state, lane):
@@ -623,10 +624,11 @@ def swing_points(closed, lookback=10):
 def stop_and_target(closed, entry_price, entry_open_time, side, s):
     """The previous-structure stop and its target, or (None, None) when no structure is found.
 
-    A BUY stops under the last confirmed swing low below the entry, a SELL over the last confirmed
-    swing high above it. When price sits at the extreme of the range (no swing on that side yet),
-    the extreme of the last `swing_lookback` candles is used instead. The target is `tp_rr` times
-    the stop distance from the entry, so the default 1.0 risks 1 to make 1.
+    Previous structure = the range of the last `swing_lookback` candles up to and including the
+    entry (signal) candle. A BUY stops at the LOWEST low of that range, a SELL at its HIGHEST
+    high, so the stop always sits beyond the whole leg the entry came from (the entry candle
+    itself is part of the range). The target is `tp_rr` times the stop distance from the entry
+    (default 1.5R); the 1:1 first target is the partial-close level.
     """
     if closed is None or not len(closed) or not side:
         return None, None
@@ -640,15 +642,13 @@ def stop_and_target(closed, entry_price, entry_open_time, side, s):
             return None, None
         upto = closed.iloc[:entry_idx + 1].reset_index(drop=True)
         hi, lo = upto["high"].to_numpy(float), upto["low"].to_numpy(float)
-        highs, lows = swing_points(upto, look)
-        if side > 0:                                   # BUY: stop under the last swing low
-            below = [i for i in lows if lo[i] < entry]
-            stop = float(lo[max(below)]) if below else float(lo[max(0, entry_idx - look + 1):entry_idx + 1].min())
+        first = max(0, entry_idx - look + 1)
+        if side > 0:                                   # BUY: stop under the lowest low of the leg
+            stop = float(lo[first:entry_idx + 1].min())
             if stop >= entry:
                 return None, None
-        else:                                          # SELL: stop over the last swing high
-            above = [i for i in highs if hi[i] > entry]
-            stop = float(hi[max(above)]) if above else float(hi[max(0, entry_idx - look + 1):entry_idx + 1].max())
+        else:                                          # SELL: stop over the highest high of the leg
+            stop = float(hi[first:entry_idx + 1].max())
             if stop <= entry:
                 return None, None
         risk = abs(entry - stop)

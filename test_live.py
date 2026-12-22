@@ -517,6 +517,26 @@ chk("in level mode a later signal opens no second trade",
     not st_nosig["trades"] and st_nosig["signals"][-1]["action"].startswith("SKIPPED"),
     st_nosig["signals"][-1]["action"] if st_nosig["signals"] else "no signal seen")
 
+# ---------------------------------------------------------------- previous-structure stop: last N candles' extreme
+_idx = pd.date_range("2026-11-24T09:00:00Z", periods=40, freq="5min", tz="UTC")
+_lows = [100.0] * 40
+_lows[5], _lows[25], _lows[30] = 80.0, 95.0, 99.0       # old deep swing, recent leg low, entry candle low
+_highs = [100.0] * 40
+_highs[5], _highs[27], _highs[30] = 130.0, 106.0, 100.5
+_sf = pd.DataFrame({"open_time": _idx, "open": [100.0] * 40, "high": _highs, "low": _lows,
+                    "close": [100.0] * 40})
+_bs, _bt = engine.stop_and_target(_sf, 100.0, _idx[30], 1, S)
+chk("BUY stop = lowest low of the last 10 candles up to the entry candle (not an older deeper swing)",
+    _bs == 95.0 and _bt == 107.5, f"stop {_bs} target {_bt}")
+_ss, _st = engine.stop_and_target(_sf, 100.0, _idx[30], -1, S)
+chk("SELL stop = highest high of the last 10 candles up to the entry candle",
+    _ss == 106.0 and _st == 91.0, f"stop {_ss} target {_st}")
+_s2, _t2 = engine.stop_and_target(_sf, 100.0, _idx[30], 1, dict(S, swing_lookback=2))
+chk("a smaller structure lookback uses only the last N candles", _s2 == 99.0,
+    f"stop {_s2} target {_t2}")
+chk("a BUY stop is always below the entry price and a SELL stop above it",
+    _bs < 100.0 and _ss > 100.0, f"BUY {_bs} · SELL {_ss}")
+
 print(f"\nBUILD: {engine.RULES_BUILD}")
 print("ALL PASS" if all(ROWS) else f"SOME FAILED ({ROWS.count(False)}/{len(ROWS)})")
 sys.exit(0 if all(ROWS) else 1)

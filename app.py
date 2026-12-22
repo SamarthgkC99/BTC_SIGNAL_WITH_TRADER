@@ -1322,7 +1322,9 @@ with tab_set:
     min_profit_inr = st.number_input("Minimum profit to lock after fees (₹) — after the 75% close the stop "
                                      "moves so the whole trade nets at least this, fees included (0 = break-even after fees)",
                                      0.0, 100000.0, float(S.get("min_profit_after_fees_inr", 0.0) or 0.0), 5.0)
-    swing_lookback = st.number_input("Structure lookback (candles each side of a swing high/low)",
+    swing_lookback = st.number_input("Previous structure lookback for the stop (candles back from the "
+                                     "entry candle; stop = lowest low for a BUY, highest high for a SELL, "
+                                     "of these candles)",
                                      2, 50, int(S.get("swing_lookback", 10) or 10), 1)
     entry_at_level = st.checkbox("Enter at the level candle instead of the signal (off by default) — the "
                                  "trade then opens at the level price on the level's own side, at that "
@@ -1341,9 +1343,12 @@ with tab_set:
                "is taken however far it is past its level. If you tick "
                "**Enter at the level candle**, a new level becomes the entry instead: the trade opens at the "
                "level price, on the level's origin side, at that candle's close, with no signal waited for. "
-               "Every trade carries a stop at the previous structure (the nearest swing high above a SELL "
-               "or swing low under a BUY). When the price reaches 1:1, 75% of the lot is closed there and "
-               "the stop of the rest moves to the entry price; the rest runs to 1.5R (or your final target), "
+               "Every trade carries a stop at the previous structure: for a BUY the lowest low, for a "
+               "SELL the highest high, of the last N candles up to and including the signal candle (N = "
+               "'Previous structure lookback', default 10 = 50 minutes). When the price reaches 1:1, "
+               "75% of the lot is closed there and "
+               "the stop of the rest moves to the entry price; the rest runs to 1.5R (or your final "
+               "target), "
                "the opposite signal, or 11:00pm IST, whichever comes first. "
                "One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
                "Thursday is skipped by default (Tue and Wed only). The old-signal carry-in at the window's "
