@@ -59,14 +59,33 @@ Trading rules (all editable in Settings)
     the stop used the last swing low/high that needed 10 candles on each side to be confirmed, so
     it could be a stale 50-minute-old swing only a few dollars from the entry (trade #3 on
     22 Dec: BUY 44,860, stop 44,833.50, stopped in 1 candle, then price went to 45,500+).
-  * Partial target at 1:1 (default ON, 75%). When the price reaches the 1:1 distance (the same
-    as the stop), 75% of the lot is closed there and that profit is booked; the stop of the
-    rest moves to the entry price and the rest runs to the final target `tp_rr` (default 1.5R,
-    so +0.5R more). The trade then ends at that stop (breakeven), that final target, the
+  * 1h 20-EMA trend filter (default ON, v35, 23 Dec 2026). Above the 1h 20-EMA: BUY signals
+    only. Below it: SELL signals only. A signal against the trend is skipped (auto and Force).
+    The side checked is the side the trade would take (a rejection follows its level's origin).
+    The 1h closes come from 300 closed 1h candles; if that fetch fails, the loaded candles are
+    resampled to the hour. Settings: "1h 20-EMA trend filter". The page shows the current 1h
+    trend under the Latest signal box.
+  * Partial target at 1:1 + trailing stop (default ON, v35, 23 Dec 2026). When the price
+    reaches the 1:1 distance (the same as the stop), 75% of the lot is closed there and that
+    profit is booked; the stop of the rest moves to a fee-safe price at or past the entry, and
+    the rest then TRAILS: the stop moves to the lowest low (BUY) or highest high (SELL) of the
+    last 2 closed 5m candles, only forward, never back. The 1.5R final target stays active
+    (`tp_rr`, default 1.5R). The trade ends at the trailed stop, that final target, the
     opposite signal or 23:00 IST. Settings: "Close this % of the lot at the 1:1 target" (0 =
-    off) and "Final target for the rest of the lot". On Delta close 75% of the position at 1:1;
-    the phone message says so when it happens. If fees are charged on both parts, both are
-    included in the trade's result.
+    off), "Final target for the rest of the lot", "Trail the stop after 1:1", "Trailing stop
+    candles" (N, default 2) and "Keep the 1.5R final target while the stop trails". On Delta the
+    75% part is closed and the stop order is replaced as it trails (new stop first, then the old
+    one is cancelled); the phone message says so at the 1:1 close. If fees are charged on both
+    parts, both are included in the trade's result.
+  * v35 replay (23 Dec 2026, 1 lot, fee 0.059% per side, final rules with the 1h 20-EMA trend
+    filter, 75% at 1:1, rest trails the last 2 closed candles, 1.5R target kept):
+      2025: 36 trades, 19 wins (52.8%), gross +$1.58, fees $4.31, net -$2.72 (about -Rs 253).
+            Exits: STOP 25, WINDOW_END 10, TARGET 1.
+      2026: 32 trades, 14 wins (43.8%), gross -$3.06, fees $2.69, net -$5.74 (about -Rs 534).
+            Exits: STOP 17, WINDOW_END 13, TARGET 2.
+    Both years still lose: fees are bigger than the gross profit in 2025, and 2026 is negative
+    before fees. Details in the chat. The 1h trend filter checks the side the trade takes
+    (the earlier v34 replay checked the pattern's raw side for rejections).
   * 16 Dec 2026 replays (2025 year):
       - All four new defaults (gap 0.75, no carry-in, no Thursday, 75% at 1:1 + rest to 1.5R):
         1 trade in the whole year, -$0.52. The 2025 window had only 7 in-window signals; just

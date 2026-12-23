@@ -555,6 +555,101 @@ chk("a smaller structure lookback uses only the last N candles", _s2 == 99.0,
 chk("a BUY stop is always below the entry price and a SELL stop above it",
     _bs < 100.0 and _ss > 100.0, f"BUY {_bs} · SELL {_ss}")
 
+# ---------------------------------------------------------------- final rules: 1h 20-EMA trend filter
+chk("final rules are the defaults: 1h trend filter on, trail after 1:1 on (2 candles), target kept",
+    bool(engine.DEFAULT_SETTINGS["trend_filter_1h"]) and bool(engine.DEFAULT_SETTINGS["trail_after_1r"])
+    and int(engine.DEFAULT_SETTINGS["trail_candles"]) == 2 and bool(engine.DEFAULT_SETTINGS["trail_keep_target"]),
+    f"trend={engine.DEFAULT_SETTINGS['trend_filter_1h']} trail={engine.DEFAULT_SETTINGS['trail_after_1r']}")
+
+_h_idx = pd.date_range("2026-11-20T00:00:00Z", periods=40, freq="1h")
+_up = [100.0 + i for i in range(40)]
+_h_up = pd.DataFrame({"open_time": _h_idx, "open": _up, "high": _up, "low": _up, "close": _up})
+_h_dn = pd.DataFrame({"open_time": _h_idx, "open": _up[::-1], "high": _up[::-1], "low": _up[::-1],
+                      "close": _up[::-1]})
+_t_idx = pd.date_range("2026-11-21T12:00:00Z", periods=6, freq="5min", tz="UTC")
+_closed_t = pd.DataFrame({"open_time": _t_idx, "open": 139.0, "high": 139.0, "low": 139.0, "close": 139.0})
+_closed_td = pd.DataFrame({"open_time": _t_idx, "open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0})
+_tr_up = engine.hourly_trend(_closed_t, _h_up, IV).iloc[-1]
+_tr_dn = engine.hourly_trend(_closed_td, _h_dn, IV).iloc[-1]
+_tr_none = engine.hourly_trend(_closed_t, None, IV).iloc[-1]
+chk("the 1h trend reads above the 20-EMA in a rising market and below it in a falling one",
+    _tr_up == 1 and _tr_dn == -1, f"up {_tr_up} down {_tr_dn}")
+chk("with no 1h data the 5m candles are resampled to the hour (no clear trend on 6 candles)",
+    _tr_none == 0, _tr_none)
+
+
+def _tev(pattern, sd, origin, t):
+    return {"event_time": t, "level_time": t, "level_price": 138.0, "event_price": 139.0, "pattern": pattern,
+            "signal_side": sd, "origin_direction": origin, "level_invalidated": False}
+
+
+_evs = pd.DataFrame([
+    _tev("Strong close above level (candidate)", 1, "Bullish", _t_idx[-1]),    # BUY, with the uptrend
+    _tev("Strong close below level (candidate)", -1, "Bearish", _t_idx[-1]),  # SELL, against the uptrend
+    _tev("Bearish rejection (candidate)", -1, "Bullish", _t_idx[-1]),         # rejection traded BUY, with the trend
+    _tev("Bearish rejection (candidate)", -1, "Bearish", _t_idx[-1]),         # rejection traded SELL, against
+    _tev("Touch / no defined pattern", 0, "Bullish", _t_idx[-1]),             # bare touch: no signal
+])
+S_tr = dict(S, trend_filter_1h=True)
+_kept = engine.filter_trend_events(_evs, _closed_t, S_tr, _h_up)
+chk("above the 1h 20-EMA: BUY signals pass, SELL signals are skipped",
+    len(_kept) == 3 and list(_kept["signal_side"]) == [1, -1, 0],
+    f"kept {len(_kept)} of {len(_evs)}")
+chk("the trend check follows the trade side (a rejection on a Bullish level is a BUY)",
+    list(_kept["origin_direction"])[:2] == ["Bullish", "Bullish"], list(_kept["origin_direction"]))
+_kept_dn = engine.filter_trend_events(_evs, _closed_td, S_tr, _h_dn)
+chk("below the 1h 20-EMA: SELL signals pass, BUY signals are skipped",
+    len(_kept_dn) == 3 and list(_kept_dn["origin_direction"]) == ["Bearish", "Bearish", "Bullish"],
+    list(_kept_dn["pattern"]))
+chk("the trend filter can be switched off",
+    len(engine.filter_trend_events(_evs, _closed_t, dict(S, trend_filter_1h=False), _h_up)) == len(_evs))
+
+# ---------------------------------------------------------------- final rules: 1:1 partial, trail the rest, keep the target
+S_trd = dict(S, fee_pct=0.059, partial_tp_pct=75.0, tp_rr=1.5, trail_after_1r=True, trail_candles=2,
+             trail_keep_target=True)
+
+
+def _final_trade(highs, lows, closes, settings=S_trd):
+    idx = pd.date_range("2026-11-24T09:00:00Z", periods=len(highs), freq="5min", tz="UTC")
+    f = pd.DataFrame({"open_time": idx, "open": closes, "high": highs, "low": lows, "close": closes})
+    t = engine.build_trade(1, settings, 1, "Strong close above level (candidate)", "Bullish", False,
+                           idx[0].isoformat(), 100.0, idx[0].isoformat(), (idx[0] + IV).isoformat(), 100.0,
+                           "Delta Exchange India (BTCUSD perp)", "WINDOW", "auto", stop_price=95.0, target_price=107.5)
+    t["window_end"] = None
+    st = engine.new_state(settings)
+    st["trades"].append(t)
+    engine._process_exits(st, f, IV)
+    return t
+
+
+tr1 = _final_trade([100.0, 106.0, 105.0, 105.0, 103.0], [100.0, 99.5, 101.0, 101.5, 100.0],
+                   [100.0, 105.0, 104.0, 104.0, 100.1])
+chk("after 1:1 the 75% is booked and the trail becomes active",
+    tr1.get("partial_done") is True and tr1.get("trail_active") is True, tr1.get("partial_done"))
+chk("the trailed stop is the lowest low of the last 2 closed candles (only forward) and closes the rest",
+    tr1["status"] == "CLOSED" and tr1["exit_reason"] == "STOP" and abs(tr1["exit_price"] - 101.0) < 1e-9,
+    f"{tr1.get('exit_reason')} @ {tr1.get('exit_price')} stop {tr1.get('stop_price')}")
+chk("the trailed stop never sits below the fee-safe entry stop",
+    float(tr1.get("stop_price") or 0) >= 100.0, tr1.get("stop_price"))
+
+tr2 = _final_trade([100.0, 106.0, 108.5], [100.0, 99.5, 104.0], [100.0, 105.0, 108.0])
+chk("the 1.5R final target stays active after the trail starts (rest closes at 107.5)",
+    tr2["status"] == "CLOSED" and tr2["exit_reason"] == "TARGET" and abs(tr2["exit_price"] - 107.5) < 1e-9,
+    f"{tr2.get('exit_reason')} @ {tr2.get('exit_price')}")
+
+tr3 = _final_trade([100.0, 106.0, 105.0, 105.0], [100.0, 99.5, 101.0, 101.5], [100.0, 105.0, 104.0, 104.0],
+                   settings=dict(S_trd, trail_after_1r=False))
+chk("with the trail off, the stop stays at the fee-safe entry price after the partial",
+    tr3["status"] == "OPEN" and abs(float(tr3.get("stop_price") or 0) - 100.0) < 0.05
+    and not tr3.get("trail_active"),
+    f"{tr3['status']} stop {tr3.get('stop_price')}")
+
+tr4 = _final_trade([100.0, 106.0], [100.0, 94.0], [100.0, 105.0])
+chk("before 1:1 the structure stop still closes the whole lot",
+    tr4["status"] == "CLOSED" and tr4["exit_reason"] == "STOP" and abs(tr4["exit_price"] - 95.0) < 1e-9
+    and not tr4.get("partial_done"),
+    f"{tr4.get('exit_reason')} @ {tr4.get('exit_price')}")
+
 print(f"\nBUILD: {engine.RULES_BUILD}")
 print("ALL PASS" if all(ROWS) else f"SOME FAILED ({ROWS.count(False)}/{len(ROWS)})")
 sys.exit(0 if all(ROWS) else 1)

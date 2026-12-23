@@ -156,6 +156,25 @@ def fetch_klines(interval: str, limit: int, provider: str, fallback: bool):
     return providers.fetch_candles(interval, limit, allow_usd=True, provider=provider, fallback=fallback)
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def fetch_h1_closed(provider: str, fallback: bool):
+    """Closed 1h candles for the 20-EMA trend filter (the worker uses the same 300 hours)."""
+    raw, _src, _q, _err = providers.fetch_candles("1h", 300, allow_usd=True, provider=provider, fallback=fallback)
+    return signals.closed_only(raw, "1h")[0]
+
+
+def trend_events(events, closed):
+    """Apply the 1h 20-EMA trend filter to the study events (same rule as the worker)."""
+    if events is None or len(events) == 0 or not S.get("trend_filter_1h", True):
+        return events
+    h1c = None
+    try:
+        h1c = fetch_h1_closed(provider, provider_fallback)
+    except Exception:                                           # noqa: BLE001 - 5m resample is the fallback
+        h1c = None
+    return engine.filter_trend_events(events, closed, S, h1c)
+
+
 def set_settings(**changes):
     """Merge changes into the saved settings (used by the quick buttons)."""
     current = engine.merge_settings(STORE.read("settings"))
@@ -372,6 +391,7 @@ if data_ok:
 
 if data_ok:
     dfi, levels, events = signals.run_study(closed, params, interval)
+    events = trend_events(events, closed)
     live_price = float(chart_df["close"].iloc[-1])
 else:
     events, levels, live_price = pd.DataFrame(), [], None
@@ -396,6 +416,7 @@ def study_fragment():
             data_ok, fetch_error = False, "Not enough fully closed candles after excluding the current candle."
     if data_ok:
         dfi, levels, events = signals.run_study(closed, params, interval)
+        events = trend_events(events, closed)
         live_price = float(chart_df["close"].iloc[-1])
     else:
         events, levels, live_price = pd.DataFrame(), [], None
@@ -713,6 +734,7 @@ def pnl_fragment():
             data_ok, fetch_error = False, "Not enough fully closed candles after excluding the current candle."
         else:
             _dfi, _levels, events = signals.run_study(closed, params, interval)
+            events = trend_events(events, closed)
     _st, state_err = read_key("state")
     state = _st or engine.new_state(S)
     price_for_pnl = live_price if live_price else state.get("last_price")
@@ -1320,6 +1342,16 @@ with tab_set:
     min_profit_inr = st.number_input("Minimum profit to lock after fees (₹) — after the 75% close the stop "
                                      "moves so the whole trade nets at least this, fees included (0 = break-even after fees)",
                                      0.0, 100000.0, float(S.get("min_profit_after_fees_inr", 0.0) or 0.0), 5.0)
+    trend_filter_1h = st.checkbox("1h 20-EMA trend filter — above the 1h 20-EMA: BUY only; below it: SELL only; "
+                                  "against-trend signals are skipped (auto and Force)",
+                                  value=bool(S.get("trend_filter_1h", True)))
+    trail_after_1r = st.checkbox("Trail the stop after 1:1 — the stop moves to the lowest low (BUY) / highest high "
+                                 "(SELL) of the last N closed 5m candles, only forward",
+                                 value=bool(S.get("trail_after_1r", True)))
+    trail_candles = st.number_input("Trailing stop candles (N) — last N closed candles", 1, 20,
+                                    int(S.get("trail_candles", 2) or 2), 1)
+    trail_keep_target = st.checkbox("Keep the 1.5R final target while the stop trails",
+                                    value=bool(S.get("trail_keep_target", True)))
     swing_lookback = st.number_input("Previous structure lookback for the stop (candles back from the "
                                      "entry candle; stop = lowest low for a BUY, highest high for a SELL, "
                                      "of these candles)",
@@ -1343,10 +1375,13 @@ with tab_set:
                "level price, on the level's origin side, at that candle's close, with no signal waited for. "
                "Every trade carries a stop at the previous structure: for a BUY the lowest low, for a "
                "SELL the highest high, of the last N candles up to and including the signal candle (N = "
-               "'Previous structure lookback', default 10 = 50 minutes). When the price reaches 1:1, "
-               "75% of the lot is closed there and "
-               "the stop of the rest moves to the entry price; the rest runs to 1.5R (or your final "
-               "target), "
+               "'Previous structure lookback', default 10 = 50 minutes). "
+               "**1h 20-EMA trend filter** (on by default): close above the 1h 20-EMA = BUY signals only, "
+               "below = SELL signals only, against-trend signals are skipped. When the price reaches 1:1, "
+               "75% of the lot is closed there and the stop of the rest moves to the fee-safe entry price; "
+               "after that the stop **trails the last 2 closed 5m candles** (lowest low for a BUY, highest "
+               "high for a SELL; forward only) while the 1.5R target stays active. The rest runs to the "
+               "1.5R target, the trailed stop, the opposite signal, or 11:00pm IST, whichever comes first. "
                "the opposite signal, or 11:00pm IST, whichever comes first. "
                "One position only: it flips on the opposite signal and closes at 11:00pm IST either way. "
                "Thursday is skipped by default (Tue and Wed only). The old-signal carry-in at the window's "
@@ -1368,6 +1403,8 @@ with tab_set:
                    fee_pct=float(fee_pct), max_hold_bars=int(max_hold_bars),
                    max_window_trades=int(max_window_trades), tp_rr=float(tp_rr),
                    partial_tp_pct=float(partial_tp_pct), min_profit_after_fees_inr=float(min_profit_inr),
+                   trend_filter_1h=bool(trend_filter_1h), trail_after_1r=bool(trail_after_1r),
+                   trail_candles=int(trail_candles), trail_keep_target=bool(trail_keep_target),
                    swing_lookback=int(swing_lookback), entry_at_level=bool(entry_at_level),
                    skip_thursday=bool(skip_thursday), carry_in_signal=bool(carry_in),
                    force_hours_enabled=bool(force_hours_enabled), allowed_origins=allowed_origins,
@@ -1399,6 +1436,8 @@ with tab_set:
                        max_window_trades=int(max_window_trades),
                        tp_rr=float(tp_rr), partial_tp_pct=float(partial_tp_pct),
                        min_profit_after_fees_inr=float(min_profit_inr),
+                       trend_filter_1h=bool(trend_filter_1h), trail_after_1r=bool(trail_after_1r),
+                       trail_candles=int(trail_candles), trail_keep_target=bool(trail_keep_target),
                        swing_lookback=int(swing_lookback),
                        entry_at_level=bool(entry_at_level),
                        skip_thursday=bool(skip_thursday),
@@ -1789,6 +1828,7 @@ def latest_signal_fragment():
         if len(closed_ls) < 50:
             raise ValueError("not enough closed candles")
         _dfi_ls, _levels_ls, ev_ls = signals.run_study(closed_ls, params, interval)
+        ev_ls = trend_events(ev_ls, closed_ls)
     except Exception:                                           # noqa: BLE001
         with st.container(border=True):
             st.info("No signal right now (data not loaded).")
@@ -1808,6 +1848,14 @@ def latest_signal_fragment():
         s2.metric("Signal time (IST)", closed_at.tz_convert(IST).strftime("%d %b %H:%M"))
         s3.metric("Event time (IST)", pd.Timestamp(ls["event_time"]).tz_convert(IST).strftime("%d %b %H:%M"))
         s4.metric("Event price", f"${float(ls['event_price']):,.2f}")
+        try:
+            _h1c = fetch_h1_closed(provider, provider_fallback) if S.get("trend_filter_1h", True) else None
+            _tr = int(engine.hourly_trend(closed_ls, _h1c, iv_ls).iloc[-1])
+        except Exception:                                       # noqa: BLE001
+            _tr = 0
+        st.caption("1h 20-EMA trend filter: " + {1: "price is ABOVE the 1h 20-EMA — BUY signals only",
+                                                 -1: "price is BELOW the 1h 20-EMA — SELL signals only",
+                                                 0: "no clear trend reading — against-trend signals are skipped"}.get(_tr, "off"))
 
 
 latest_signal_fragment()

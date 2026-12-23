@@ -50,6 +50,7 @@ import os
 import traceback
 import uuid
 
+import numpy as np
 import pandas as pd
 
 import providers
@@ -71,6 +72,10 @@ DEFAULT_SETTINGS = dict(
     partial_tp_pct=75.0,              # % of the lot closed at the 1:1 target; 0 = off, the rest runs to tp_rr
     min_profit_after_fees_inr=0.0,    # after the 1:1 part, move the stop so the whole trade nets at least this (₹) after fees
     swing_lookback=10,                # previous structure for the stop: candles back from the entry candle (lowest low / highest high)
+    trail_after_1r=True,              # True: after 1:1, trail the stop on the last `trail_candles` closed candles (forward only)
+    trail_candles=2,                  # candles used by the trailing stop (lowest low / highest high of the last N closed candles)
+    trail_keep_target=True,           # True: the final target stays active with trailing; False: exit by trail, flip or 23:00
+    trend_filter_1h=True,             # True: 1h 20-EMA trend filter; above = BUY only, below = SELL only, against-trend signals skipped
     skip_thursday=True,               # trade only Tuesday and Wednesday (no new entries on Thursday)
     carry_in_signal=False,            # use that day's newest signal from before 19:00 at the window's first cycle
     entry_at_level=False,             # OFF: enter at the signal candle (the strong close / rejection). True = enter at the level candle itself
@@ -242,14 +247,23 @@ def _process_exits(state, closed, iv):
             side = int(t.get("side_num") or 0)
             stop, target = t.get("stop_price"), t.get("target_price")
             first = t.get("first_target_price")
+            trail_on = bool(t.get("trail_after_1r"))
+            if trail_on and not bool(t.get("trail_keep_target", True)):
+                target = None
             hit = None
             if stop is not None:                       # the stop is checked first: the safe assumption
                 if (side > 0 and row.low <= stop) or (side < 0 and row.high >= stop):
                     hit = (float(stop), "STOP")
-            if hit is None and first is not None and not t.get("partial_done"):
+            has_part = float(t.get("partial_tp_pct") or 0.0) > 0.0
+            if hit is None and first is not None and not t.get("partial_done") and has_part:
                 if (side > 0 and row.high >= first) or (side < 0 and row.low <= first):
                     _book_partial(t, float(first), (row.open_time + iv).isoformat())
-            if hit is None and target is not None:
+                    if trail_on:
+                        t["trail_active"] = True       # 75% booked at 1:1: the rest now trails
+            if hit is None and first is not None and trail_on and not has_part and not t.get("trail_active"):
+                if (side > 0 and row.high >= first) or (side < 0 and row.low <= first):
+                    t["trail_active"] = True           # 1:1 reached: the stop now trails the last N closed candles
+            if hit is None and target is not None:      # final target stays active (unless trail_keep_target is off)
                 if (side > 0 and row.high >= target) or (side < 0 and row.low <= target):
                     hit = (float(target), "TARGET")
             if hit is not None:
@@ -261,6 +275,18 @@ def _process_exits(state, closed, iv):
             elif h > 0 and k >= h:
                 price, reason = float(row.close), "TIME"
             else:
+                if trail_on and t.get("trail_active"):   # move the stop forward to the last N closed candles
+                    tn = max(1, int(t.get("trail_candles") or 2))
+                    seg = after.iloc[max(0, k - tn):k]
+                    cur = t.get("stop_price")
+                    if side > 0:
+                        new_stop = float(seg["low"].min())
+                        if cur is None or new_stop > cur:
+                            t["stop_price"] = new_stop
+                    else:
+                        new_stop = float(seg["high"].max())
+                        if cur is None or new_stop < cur:
+                            t["stop_price"] = new_stop
                 continue
             close_trade(t, price, reason, (row.open_time + iv).isoformat(), k, after.iloc[:k])
             break
@@ -413,6 +439,64 @@ def side_for_event(ev):
     return side_from_pattern(ev.get("pattern"), ev.get("signal_side", 0), ev.get("origin_direction"))
 
 
+def hourly_trend(closed, df_1h=None, iv=None):
+    """1h 20-EMA trend for each closed candle: +1 above (BUY only), -1 below (SELL only), 0 no data.
+
+    The 1h closes come from the closed 1h candles when given, else from the loaded candles
+    resampled to the hour (the same way the backtest did it). A candle's trend is the last 1h
+    EMA whose hour has closed by that candle's close time.
+    """
+    if closed is None or closed.empty:
+        return pd.Series(dtype=float)
+    iv = pd.Timedelta(minutes=signal_interval_min(iv))
+    if df_1h is not None and len(df_1h):
+        h1 = df_1h.set_index("open_time")["close"].astype(float).sort_index()
+        h1 = h1[~h1.index.duplicated(keep="last")]
+    else:
+        h1 = closed.set_index("open_time")["close"].astype(float).resample("1h").last().dropna()
+    if len(h1) < 2:
+        return pd.Series(0, index=closed["open_time"].to_numpy())
+    ema = h1.ewm(span=20, adjust=False).mean()
+    ema_at = pd.Series(ema.to_numpy(), index=pd.DatetimeIndex(h1.index) + pd.Timedelta(hours=1)).sort_index()
+    idx = pd.DatetimeIndex(pd.to_datetime(closed["open_time"], utc=True) + iv)
+    e = ema_at.reindex(ema_at.index.union(idx)).ffill().reindex(idx).to_numpy(float)
+    c = closed["close"].astype(float).to_numpy(float)
+    want = np.where(np.isnan(e), 0, np.where(c > e, 1, np.where(c < e, -1, 0)))
+    return pd.Series(want, index=closed["open_time"].to_numpy())
+
+
+def signal_interval_min(iv):
+    """Minutes of a candle interval (a Timedelta or a number of minutes)."""
+    if isinstance(iv, pd.Timedelta):
+        return int(iv / pd.Timedelta(minutes=1))
+    return 5 if iv is None else int(iv)
+
+
+def filter_trend_events(events, closed, s, df_1h=None):
+    """Drop directional signals that go against the 1h 20-EMA trend (auto and Force).
+
+    Above the 1h 20-EMA: BUY only. Below it: SELL only. No reading (no data or price exactly
+    at the EMA): no directional trade. The trend is read on the candle that made the signal.
+    The side checked is the side the trade would take (a rejection follows its level's origin).
+    A bare level touch (no signal) stays.
+    """
+    if events is None or len(events) == 0 or not s.get("trend_filter_1h", True):
+        return events
+    iv = pd.Timedelta(minutes=INTERVAL_MIN[s.get("interval", "5m")])
+    want = hourly_trend(closed, df_1h, iv)
+    wmap = {pd.Timestamp(k): int(v) for k, v in want.items()}
+    keep = []
+    for _, ev in events.iterrows():
+        sd = int(ev.get("signal_side") or 0)
+        side = int(side_for_event(ev) or 0)
+        if sd == 0 or side == 0:
+            keep.append(True)
+            continue
+        w = wmap.get(pd.Timestamp(ev["event_time"]), 0)
+        keep.append(w != 0 and side == w)
+    return events[np.array(keep, dtype=bool)]
+
+
 def signal_age(ev, latest_open, iv):
     """How many candles have closed since the signal's candle closed (display only)."""
     return int((pd.Timestamp(latest_open) - pd.Timestamp(ev["event_time"])) / iv)
@@ -509,7 +593,7 @@ def manual_entry_reason(state, s, ev, side, latest_open, iv, quote):
                         pd.Timestamp(ev["level_time"]).isoformat(), quote, side, "window", pattern=ev.get("pattern"))
 
 
-RULES_BUILD = "signal-candle entry + previous-structure stop (lowest low / highest high) + 75% at 1:1, rest to 1.5R, no gap filter v34 2026-12-22"   # shown on the page so you can confirm which build is live
+RULES_BUILD = "signal-candle entry + previous-structure stop + 1h 20-EMA trend filter + 75% at 1:1, rest trails last 2 closed candles to 1.5R, no gap filter v35 2026-12-23"   # shown on the page so you can confirm which build is live
 
 
 def open_in_lane(state, lane):
@@ -732,7 +816,13 @@ def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso,
             target = max(target, safe_t) if side > 0 else min(target, safe_t)
         trade.update(stop_price=float(stop_price), target_price=target,
                      risk_usd=round(qty * risk, 6), tp_rr=tp_rr, lock_profit_usd=round(lock_usd, 6))
-        if 0.0 < part < 100.0 and tp_rr > 1.0:                  # partial close at 1:1, rest runs to tp_rr
+        if s.get("trail_after_1r"):                            # trail after 1:1 (with a partial close when partial_tp_pct > 0)
+            trade.update(trail_after_1r=True, trail_candles=max(1, int(s.get("trail_candles", 2) or 2)),
+                         trail_keep_target=bool(s.get("trail_keep_target", True)), trail_active=False,
+                         first_target_price=entry + risk if side > 0 else entry - risk)
+            if 0.0 < part < 100.0 and tp_rr > 1.0:
+                trade.update(partial_tp_pct=part, partial_done=False)
+        elif 0.0 < part < 100.0 and tp_rr > 1.0:                # partial close at 1:1, rest runs to tp_rr
             trade.update(partial_tp_pct=part, partial_done=False,
                          first_target_price=entry + risk if side > 0 else entry - risk)
     return trade
@@ -1245,7 +1335,16 @@ def run_cycle(store):
         df, source, quote, _ = providers.fetch_candles(s["interval"], int(s["bars"]), s["allow_usd_fallback"],
                                                       s["provider"], s["provider_fallback"])
         closed, _ = signals.closed_only(df, s["interval"])
+        df_1h = None
+        if s.get("trend_filter_1h", True):
+            try:
+                h1_raw, _s1, _q1, _e1 = providers.fetch_candles(
+                    "1h", 300, s["allow_usd_fallback"], s["provider"], s["provider_fallback"])
+                df_1h, _ = signals.closed_only(h1_raw, "1h")
+            except Exception as exc:                       # noqa: BLE001 - the 5m candles still give the same 1h closes
+                print(f"[worker] 1h trend candles failed, resampling the 5m candles: {exc}", flush=True)
         _, levels, events = signals.run_study(closed, signals.params_from(s), s["interval"])
+        events = filter_trend_events(events, closed, s, df_1h)
         state = process(state, s, closed, events, source, quote, levels=levels)
     except Exception as exc:                              # noqa: BLE001
         state["last_error"] = f"{type(exc).__name__}: {exc}"

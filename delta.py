@@ -638,6 +638,29 @@ def _do_partial(s, store, t, msgs):
                "Voroa will close it when the paper trade closes.")
 
 
+def _move_stop(s, store, t, msgs):
+    """Move the Delta stop order to the paper trade's trailed stop: place the new one first, then cancel the old."""
+    d = t["delta"]
+    uid = t.get("uid") or f"id{t.get('id')}"
+    side_num = int(t.get("side_num") or 0)
+    prod = btcusd(s)
+    pid = d.get("product_id") or prod["id"]
+    d["product_id"] = pid
+    new_px = _f(t.get("stop_price"))
+    cur_px = _f(d.get("stop_price"))
+    if new_px <= 0 or abs(new_px - cur_px) < 0.005:
+        return False
+    lots_open = max(1, int(d.get("lots_open") or d.get("lots") or 1))
+    new_stop, stop_rounded = _place_stop(s, prod, lots_open, side_num, new_px,
+                                         _cid(uid, f"st{int(time.time()) % 100000}"))
+    old_stop = d.get("stop_order_id")
+    d["stop_order_id"], d["stop_price"] = new_stop.get("id"), stop_rounded
+    _save_trade(store, t)
+    if old_stop and int(old_stop) != int(new_stop.get("id") or 0):
+        _cancel(s, pid, old_stop)
+    return True
+
+
 def _do_close(s, store, t, msgs):
     """Close what is left on Delta when the paper trade closes, and cancel leftover orders."""
     d = t["delta"]
@@ -719,6 +742,24 @@ def _sync_trade(s, store, t, msgs):
     if status == "OPEN":
         if t.get("partial_done") and not d.get("partial_done") and not d.get("partial_started"):
             _do_partial(s, store, t, msgs)
+            return
+        if state == "open" and t.get("trail_after_1r"):
+            # The paper stop trails the last closed candles after 1:1: keep the Delta stop in step.
+            if d.get("stop_order_id") and abs(_f(t.get("stop_price")) - _f(d.get("stop_price"))) > 0.005:
+                try:
+                    _move_stop(s, store, t, msgs)
+                except Exception as exc:                      # noqa: BLE001 - the old stop stays in place
+                    d["last_sync_error"] = f"stop move failed: {exc}"
+                    _save_trade(store, t)
+            if (d.get("target_order_id") and not bool(t.get("trail_keep_target", True))):
+                try:                                          # no final target on this trade: remove it on Delta
+                    pid = d.get("product_id") or btcusd(s)["id"]
+                    _cancel(s, pid, d["target_order_id"])
+                    d["target_order_id"] = None
+                    _save_trade(store, t)
+                except Exception as exc:                      # noqa: BLE001
+                    d["last_sync_error"] = f"target cancel failed: {exc}"
+                    _save_trade(store, t)
         return
     if status == "CLOSED" and not d.get("closed"):
         _do_close(s, store, t, msgs)
