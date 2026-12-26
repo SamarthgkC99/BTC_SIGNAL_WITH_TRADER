@@ -873,6 +873,50 @@ def _move_stop(s, store, t, msgs):
     return True
 
 
+def _sync_stop_size(s, store, t):
+    """Keep the resting stop (and our open-lot note) no bigger than the position Delta reports.
+
+    The reduce-only limit target can fill in parts while the stop waits. Then Delta's position is
+    smaller than the stop order that was placed for the full lot. Voroa replaces the stop with one
+    for what is left (place the new one first, then cancel the old), and lowers lots_open so the
+    final close never asks for more lots than exist. Returns True when something was changed.
+    """
+    d = t["delta"]
+    uid = t.get("uid") or f"id{t.get('id')}"
+    side_num = int(t.get("side_num") or 0)
+    prod = btcusd(s)
+    pid = d.get("product_id") or prod["id"]
+    pos = _position(s, pid)
+    # Only our own direction counts. A flat (or opposite) position means the exchange already closed it.
+    left = abs(int(pos)) if pos and ((pos > 0) == (side_num > 0)) else 0
+    if left <= 0:
+        return False
+    changed = False
+    oid = d.get("stop_order_id")
+    if oid:
+        try:
+            o = _order_by_id(s, oid)
+            st = str(o.get("state") or "").lower()
+            cur = int(_f(o.get("unfilled_size"), _f(o.get("size")))) if st == "open" else 0
+        except Exception as exc:                              # noqa: BLE001 - leave the stop as it is
+            print(f"[delta] stop size check {oid}: {exc}", flush=True)
+            cur = 0
+        if cur > left:
+            new_stop, stop_rounded = _place_stop(s, prod, left, side_num, _f(t.get("stop_price")),
+                                                 _cid(uid, f"sr{int(time.time()) % 100000}"))
+            d["stop_order_id"], d["stop_price"] = new_stop.get("id"), stop_rounded
+            d["stop_size"] = left
+            _save_trade(store, t)
+            if int(new_stop.get("id") or 0) != int(oid):
+                _cancel(s, pid, oid)
+            changed = True
+    if int(d.get("lots_open") or 0) > left:
+        d["lots_open"] = left
+        _save_trade(store, t)
+        changed = True
+    return changed
+
+
 def _do_close(s, store, t, msgs):
     """Close what is left on Delta when the paper trade closes, and cancel leftover orders."""
     d = t["delta"]
@@ -956,6 +1000,15 @@ def _sync_trade(s, store, t, msgs):
         if str((t.get("delta") or {}).get("state") or "") != "open" or status != "OPEN":
             return
     if status == "OPEN":
+        if state == "open":
+            # The limit target can fill in parts: never let the stop order be bigger than what is left.
+            try:
+                _sync_stop_size(s, store, t)
+            except Exception as exc:                          # noqa: BLE001 - the old stop stays in place
+                msg = f"stop size check failed: {exc}"
+                if d.get("last_sync_error") != msg:
+                    d["last_sync_error"] = msg
+                    _save_trade(store, t)
         if t.get("partial_done") and not d.get("partial_done") and not d.get("partial_started"):
             _do_partial(s, store, t, msgs)
             return

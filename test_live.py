@@ -819,6 +819,30 @@ try:
         t6["delta"]["state"] == "open" and t6["delta"].get("entry_fill_price") == 100.0
         and t6["delta"].get("stop_order_id") and t6["delta"].get("target_order_id"),
         f"{t6['delta'].get('state')} fill {t6['delta'].get('entry_fill_price')}")
+    f7 = _FakeDelta()
+    _delta._request = f7
+    t7 = _delta_trade(1)
+    t7["lots"] = 4
+    st7, m7 = _FakeStore(t7), []
+    _delta._open_on_delta(dict(DS, delta_entry_mode="market"), st7, t7, m7)
+    d7 = t7["delta"]
+    old_stop = d7["stop_order_id"]
+    chk("the stop order is reduce-only and its size equals the open lot (4)",
+        f7.orders[int(old_stop)]["reduce_only"] == "true" and f7.orders[int(old_stop)]["size"] == 4,
+        f"{f7.orders[int(old_stop)].get('reduce_only')} {f7.orders[int(old_stop)].get('size')}")
+    f7.position -= 1                      # the reduce-only limit target fills 1 of the 4 lots
+    _delta._sync_trade(dict(DS, delta_entry_mode="market"), st7, t7, m7)
+    new_stop = f7.orders[int(d7["stop_order_id"])]
+    chk("after a part TP fill the stop is replaced by a reduce-only stop for the 3 lots left; old stop cancelled",
+        int(new_stop["id"]) != int(old_stop) and new_stop["size"] == 3 and new_stop["reduce_only"] == "true"
+        and new_stop["stop_order_type"] == "stop_loss_order" and new_stop["side"] == "sell"
+        and f7.orders[int(old_stop)]["state"] == "cancelled" and int(d7["lots_open"]) == 3,
+        f"size {new_stop.get('size')} lots_open {d7.get('lots_open')} old {f7.orders[int(old_stop)]['state']}")
+    n7 = len(_posts(f7))
+    _delta._sync_trade(dict(DS, delta_entry_mode="market"), st7, t7, m7)
+    chk("a stop that already matches the open position is left alone",
+        len(_posts(f7)) == n7 and int(d7["stop_order_id"]) == int(new_stop["id"]),
+        f"{len(_posts(f7)) - n7} new order(s)")
 finally:
     _delta._request, _delta.btcusd, _delta.LIMIT_ENTRY_WAIT = _orig_request, _orig_btcusd, _orig_wait
 
