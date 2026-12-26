@@ -964,7 +964,7 @@ def _usd_inr(s):
 
 
 def _fmt_ist(ts):
-    return pd.Timestamp(ts).tz_convert(signals.IST).strftime("%d %b %H:%M IST") if ts else "-"
+    return pd.Timestamp(ts).tz_convert(signals.IST).strftime("%d %b %I:%M %p IST") if ts else "-"
 
 
 def signal_message(state, s, info):
@@ -1002,7 +1002,7 @@ def status_text(s, state):
     """Plain-text status for a Telegram reply. Easy to read on a phone."""
     now = pd.Timestamp.now(tz=signals.IST)
     rate = _usd_inr(s)
-    out = ["BTC TRADER STATUS", now.strftime("%d %b %Y, %H:%M IST"), "", "LATEST SIGNAL (today)"]
+    out = ["BTC TRADER STATUS", now.strftime("%d %b %Y, %I:%M %p IST"), "", "LATEST SIGNAL (today)"]
     sig = state.get("last_signal")
     if not sig:
         out.append("None. No level made today has fired a valid signal.")

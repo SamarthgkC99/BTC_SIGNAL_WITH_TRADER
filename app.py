@@ -164,7 +164,7 @@ def set_settings(**changes):
 
 
 def ist_str(series):
-    return series.dt.tz_convert(IST).dt.strftime("%Y-%m-%d %H:%M")
+    return series.dt.tz_convert(IST).dt.strftime("%Y-%m-%d %I:%M %p")
 
 
 def ist_naive(series):
@@ -233,7 +233,7 @@ def auto_usd_inr():
 
 def fx_ist(when):
     try:
-        return pd.Timestamp(when).tz_convert(IST).strftime("%d %b %Y %H:%M IST")
+        return pd.Timestamp(when).tz_convert(IST).strftime("%d %b %Y %I:%M %p IST")
     except Exception:                                      # noqa: BLE001
         return str(when or "-")
 
@@ -387,7 +387,7 @@ def study_fragment():
                         f"an earlier day is history — it is never carried into today.")
             else:
                 t_side = SIDE_LABEL.get(engine.side_for_event(today_pick)) or "no side"
-                t_when = pd.Timestamp(today_pick["event_time"]).tz_convert(IST).strftime("%a %d %b %H:%M IST")
+                t_when = pd.Timestamp(today_pick["event_time"]).tz_convert(IST).strftime("%a %d %b %I:%M %p IST")
                 t_pattern = str(today_pick["pattern"]).replace(" (candidate)", "")
                 t_rule = (f"a rejection follows the level's origin ({today_pick['origin_direction']})"
                           if engine.needs_origin_side(today_pick["pattern"])
@@ -403,7 +403,7 @@ def study_fragment():
 
             latest = closed.iloc[-1]
             m1, m2, m3 = st.columns(3)
-            m1.metric("Last closed candle (IST)", latest["open_time"].tz_convert(IST).strftime("%Y-%m-%d %H:%M"))
+            m1.metric("Last closed candle (IST)", latest["open_time"].tz_convert(IST).strftime("%Y-%m-%d %I:%M %p"))
             m2.metric(f"Last closed close ({quote_currency})", f'{latest["close"]:,.2f}')
             m3.metric("Candidate momentum levels", f"{len(levels)}")
 
@@ -411,7 +411,7 @@ def study_fragment():
                 live = chart_df.iloc[-1]
                 st.info(
                     f"A candle is currently forming (shown on the chart, excluded from calculations). "
-                    f"Open {live['open_time'].tz_convert(IST).strftime('%H:%M:%S IST')} · "
+                    f"Open {live['open_time'].tz_convert(IST).strftime('%I:%M:%S %p IST')} · "
                     f"O {live['open']:,.2f} / H {live['high']:,.2f} / L {live['low']:,.2f} / "
                     f"latest {live['close']:,.2f} {quote_currency}. Provisional until the interval ends.")
             st.caption(f"Active data source: {data_source} · Quote currency: {quote_currency} · "
@@ -480,8 +480,8 @@ def study_fragment():
                 f"**Level the trader uses** (today's newest SIGNAL, not the top row): "
                 f"{SIDE_LABEL.get(engine.side_for_event(_pk)) or 'no side'} — level "
                 f"{_pk['level_price']:,.2f}, origin {_pk['origin_direction']}, "
-                f"event {pd.Timestamp(_pk['event_time']).tz_convert(IST).strftime('%a %d %b %H:%M IST')}, "
-                f"level created {pd.Timestamp(_pk['level_time']).tz_convert(IST).strftime('%a %d %b %H:%M IST')}. "
+                f"event {pd.Timestamp(_pk['event_time']).tz_convert(IST).strftime('%a %d %b %I:%M %p IST')}, "
+                f"level created {pd.Timestamp(_pk['level_time']).tz_convert(IST).strftime('%a %d %b %I:%M %p IST')}. "
                 f"The row marked '⬅ trader uses this' is the only one it acts on, and a column sort you "
                 f"clicked can show an older row at the top. A **newer level above it is not a signal**: a touch "
                 f"with no strong close or rejection is marked '⚠️ not a signal (no pattern)', its trade column "
@@ -527,7 +527,7 @@ def open_trade_levels_html():
         # Entry time in IST, e.g. "17 Dec 2026, 14:30 IST"
         time_txt = "-"
         try:
-            time_txt = pd.Timestamp(t_lv.get("entry_time")).tz_convert(IST).strftime("%d %b %Y, %H:%M IST")
+            time_txt = pd.Timestamp(t_lv.get("entry_time")).tz_convert(IST).strftime("%d %b %Y, %I:%M %p IST")
         except Exception:                                       # noqa: BLE001
             time_txt = str(t_lv.get("entry_time") or "-")
         # Live price: newest fetched candle close, then state last_price
@@ -699,7 +699,7 @@ def pnl_fragment():
                        + " 7–11pm IST)")
         else:
             nxt = next_window_start(now_utc, days=(1, 2) if S.get("skip_thursday", True) else (1, 2, 3))
-            st.info("Trade window closed" + (f" · next opens {nxt.strftime('%a %d %b %H:%M IST')}" if nxt is not None else ""))
+            st.info("Trade window closed" + (f" · next opens {nxt.strftime('%a %d %b %I:%M %p IST')}" if nxt is not None else ""))
         st.caption(f"Last worker run: {state.get('last_run_utc') or 'never'} · data: {state.get('last_source') or '-'}")
         if state.get("last_error"):
             st.warning(f"Worker's last error: {state['last_error']}")
@@ -763,7 +763,7 @@ def pnl_fragment():
                       if S.get("carry_in_signal", False) else ".")
                    + (" Thursday is skipped (Tue and Wed only)." if S.get("skip_thursday", True) else ""))
         def _res(kind, text):
-            st.session_state["test_result"] = (kind, text, pd.Timestamp.now(tz=IST).strftime("%H:%M:%S"))
+            st.session_state["test_result"] = (kind, text, pd.Timestamp.now(tz=IST).strftime("%I:%M:%S %p"))
 
         def force_place(trigger="manual", session_end=None):
             """Place today's newest signal at the live price. Returns (kind, message).
@@ -872,8 +872,8 @@ def pnl_fragment():
             f_used = len([t for t in state.get("trades", [])
                           if t.get("trigger") == "force-hours" and t.get("entry_time")
                           and engine.ist_date(t["entry_time"]) == pd.Timestamp.now(tz=IST).date()])
-            st.success(f"**FORCE HOURS ON** · started {f_start.tz_convert(IST).strftime('%H:%M')} IST · "
-                       f"ends {f_end.tz_convert(IST).strftime('%H:%M')} IST · {f_used} trade(s) this session "
+            st.success(f"**FORCE HOURS ON** · started {f_start.tz_convert(IST).strftime('%I:%M %p')} IST · "
+                       f"ends {f_end.tz_convert(IST).strftime('%I:%M %p')} IST · {f_used} trade(s) this session "
                        f"(no limit) · a position still open at the end is closed at the market.")
         else:
             st.caption("Off. Start a session and the trader takes today's signals automatically right now — outside "
@@ -892,9 +892,9 @@ def pnl_fragment():
                 st.error(f"Could not save: {type(exc).__name__}")
                 return
             if extend:
-                st.session_state["force_note"] = f"Session extended to {end.tz_convert(IST).strftime('%H:%M')} IST."
+                st.session_state["force_note"] = f"Session extended to {end.tz_convert(IST).strftime('%I:%M %p')} IST."
                 st.rerun()
-            note_txt = f"Force hours started: until {end.tz_convert(IST).strftime('%H:%M')} IST."
+            note_txt = f"Force hours started: until {end.tz_convert(IST).strftime('%I:%M %p')} IST."
             if S["window_lane"] != "RUNNING":
                 note_txt += " Trading is not RUNNING, so nothing will be taken — press ▶ Start above first."
             kind, text = force_place(trigger="force-hours", session_end=end)
@@ -960,7 +960,7 @@ def pnl_fragment():
                          f"{'inside' if win_now else 'outside'} {days_txt} 19:00–23:00 IST · trading is {S['window_lane']}"))
             f_end_now = engine.force_session_end(S, now_u)
             rows.append(("Force trading hours", "✅" if f_end_now else "ℹ️",
-                         (f"ON, ends {f_end_now.tz_convert(IST).strftime('%H:%M')} IST — today's signals are taken "
+                         (f"ON, ends {f_end_now.tz_convert(IST).strftime('%I:%M %p')} IST — today's signals are taken "
                           f"automatically with no limit, and any open position is closed at the market when it ends")
                          if f_end_now else
                          "off — the trader only takes signals inside Tue–Thu 19:00–23:00 IST (or when you press "
@@ -990,15 +990,15 @@ def pnl_fragment():
                 rows.append(("Latest directional signal", "ℹ️",
                              f"{SIDE_LABEL.get(engine.side_for_event(ls)) or 'none'} · "
                              f"{ls['pattern'].replace(' (candidate)', '')} · "
-                             f"{ls['event_time'].tz_convert(IST).strftime('%a %d %b %H:%M IST')} · {ago_c} candle(s) ago · "
+                             f"{ls['event_time'].tz_convert(IST).strftime('%a %d %b %I:%M %p IST')} · {ago_c} candle(s) ago · "
                              f"origin {ls['origin_direction']} · level {ls['level_price']:,.2f} "
-                             f"(created {pd.Timestamp(ls['level_time']).tz_convert(IST).strftime('%a %d %b %H:%M IST')}) · "
+                             f"(created {pd.Timestamp(ls['level_time']).tz_convert(IST).strftime('%a %d %b %I:%M %p IST')}) · "
                              f"level invalidated: {bool(ls['level_invalidated'])}"))
                 _nl = events.sort_values("level_time").iloc[-1]
                 rows.append(("Newest level (study list top)", "ℹ️",
                              f"{_nl['level_price']:,.2f} · origin {_nl['origin_direction']} → "
                              f"{SIDE_LABEL.get(engine.side_for_event(_nl)) or 'none'} · created "
-                             f"{pd.Timestamp(_nl['level_time']).tz_convert(IST).strftime('%a %d %b %H:%M IST')} · "
+                             f"{pd.Timestamp(_nl['level_time']).tz_convert(IST).strftime('%a %d %b %I:%M %p IST')} · "
                              f"{_nl['pattern']}"))
                 checks = [
                     ("Origin filter", S["allowed_origins"] == "Both" or ls["origin_direction"] == S["allowed_origins"],
@@ -1283,7 +1283,7 @@ with tab_set:
                     st.success(f"This address is in {ip_where}. You can paste it into the Delta whitelist box.")
                 else:
                     st.error(f"This address is in {ip_where}, not India. Delta will refuse orders sent from here.")
-                st.caption(f"Checked {pd.Timestamp.now(tz=IST).strftime('%d %b %Y %H:%M IST')} with "
+                st.caption(f"Checked {pd.Timestamp.now(tz=IST).strftime('%d %b %Y %I:%M %p IST')} with "
                            f"{ip_info['source']}"
                            + (f" · network owner: {ip_info['org']}" if ip_info["org"] else "")
                            + ". The address can change when the app restarts or moves to another machine.")
@@ -1465,8 +1465,8 @@ def latest_signal_fragment():
     with st.container(border=True):
         s1, s2, s3, s4 = st.columns(4)
         s1.metric("Signal", side_txt)
-        s2.metric("Signal time (IST)", closed_at.tz_convert(IST).strftime("%d %b %H:%M"))
-        s3.metric("Event time (IST)", pd.Timestamp(ls["event_time"]).tz_convert(IST).strftime("%d %b %H:%M"))
+        s2.metric("Signal time (IST)", closed_at.tz_convert(IST).strftime("%d %b %I:%M %p"))
+        s3.metric("Event time (IST)", pd.Timestamp(ls["event_time"]).tz_convert(IST).strftime("%d %b %I:%M %p"))
         s4.metric("Event price", f"${float(ls['event_price']):,.2f}")
 
 
