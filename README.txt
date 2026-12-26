@@ -203,6 +203,24 @@ INR display + automatic USD -> INR capturer
   Pin a rate in Settings ('USD -> INR rate', 0 = auto-captured) so the rupees stop moving.
   BTC prices, entry/exit prices and fees stay in USD.
 
+Delta Exchange orders (demo or live)
+  Settings -> 'Delta Exchange orders': save the API key and secret, pick Demo or LIVE and turn the
+  master switch ON. Only trades opened AFTER the switch was turned on are sent. Each trade gets
+  an entry, a reduce-only stop and a reduce-only limit target; Voroa mirrors the 1:1 partial, the
+  trailed stop move and the close. Fees on the notional: taker 0.05%, maker 0.02% per side (+18% GST).
+  'Limit entry' (off by default): the entry is a POST-ONLY limit order at the paper entry price
+  (a BUY rounds down to the tick, a SELL up), so the entry and the limit target are both maker
+  orders: about 0.04% for the round trip instead of 0.07%. A limit entry rests in the book:
+    - if it is still waiting after 30 seconds the trade stays open on paper and the order waits;
+    - each check (after every candle close) looks at the order: when it fills, the stop and the
+      target are placed at once. When the paper trade closes first, the order is cancelled and
+      the trade counts as not entered; a fill that lands at the same moment is closed at the market;
+    - post-only never takes liquidity: if the price has already moved past the entry price the
+      order is refused and the trade stays on paper only;
+    - the stop is still a stop-market order, so a stop-out pays the taker fee.
+  While the limit entry waits, the Delta side has no stop (there is no position yet). After it
+  fills the stop is placed at the next check, so the unprotected time is up to one candle (5 min).
+
 Reset the demo account to any balance
   Settings -> 'Reset demo account': type any starting balance in rupees for that reset. The
   balance applies to this reset only; tick 'Also save this as the normal starting balance' to

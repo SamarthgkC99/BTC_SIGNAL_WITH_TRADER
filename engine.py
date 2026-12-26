@@ -91,6 +91,7 @@ DEFAULT_SETTINGS = dict(
     delta_env="demo",                       # "demo" (fake money) or "live" (real money)
     delta_enabled=False,                    # master switch: send real orders to Delta for new trades
     delta_enabled_at=None,                  # ISO UTC time the switch was turned on: older trades are not sent
+    delta_entry_mode="market",              # "market" (taker entry) or "limit" (post-only limit entry, maker fee)
 )
 
 

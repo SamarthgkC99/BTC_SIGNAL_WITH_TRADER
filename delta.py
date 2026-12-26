@@ -3,9 +3,12 @@
 The paper trader in engine.py stays the source of truth. When the master switch is ON, every
 new paper trade (entered after the switch was turned on) is also placed on Delta:
 
-  * entry: a market order (lots of BTCUSD, 1 lot = 0.001 BTC),
+  * entry: a market order (lots of BTCUSD, 1 lot = 0.001 BTC), or with `delta_entry_mode`
+    = "limit" a post-only limit order at the trade's entry price (maker fee 0.02%). A resting
+    limit entry stays in state "pending_entry" until it fills; if the paper trade closes first
+    the order is cancelled and the trade stays paper only,
   * protection: a reduce-only stop order at the trade's stop, and a reduce-only limit order
-    at its target,
+    at its target (maker fee 0.02%),
   * at the paper trade's 1:1 partial: close the same part of the lot on Delta and move the
     stop order to the paper trade's fee-safe stop (the new stop is placed first, then the old
     one is cancelled). A position too small to split (1 lot) keeps its whole size and its
@@ -34,6 +37,7 @@ ENV_LABEL = {"demo": "Demo (fake money)", "live": "LIVE (real money)"}
 SYMBOL = "BTCUSD"
 _PRODUCT_CACHE = {}                      # (env, symbol) -> (fetched_at, product dict)
 _PRODUCT_TTL = 3600
+LIMIT_ENTRY_WAIT = 30                    # seconds to wait for a new limit entry before leaving it in the book
 
 
 class DeltaError(Exception):
@@ -353,6 +357,41 @@ def _entry_order(s, prod, lots, side_num, cid):
                       "reduce_only": "false", "client_order_id": cid})
 
 
+def limit_entry_mode(s):
+    """True when the entry must be a post-only limit order (maker fee) instead of a market order."""
+    return str((s or {}).get("delta_entry_mode") or "market").strip().lower() == "limit"
+
+
+def _entry_limit_order(s, prod, lots, side_num, entry_price, cid):
+    """Post-only limit entry at the trade's entry price: it rests in the book and pays the maker fee.
+
+    post_only=true means Delta will not let it take liquidity: if it would match at once, the order
+    is refused instead. A BUY rounds DOWN to the tick, a SELL UP, so the order always rests.
+    """
+    side = "buy" if side_num > 0 else "sell"
+    px = _to_tick(entry_price, prod, favour_up=(side == "sell"))
+    if px <= 0:
+        raise DeltaError("The entry price is not valid.")
+    return _order(s, {"product_id": prod["id"], "size": int(lots), "side": side,
+                      "order_type": "limit_order", "limit_price": _fmt_px(px, prod),
+                      "time_in_force": "gtc", "post_only": "true", "reduce_only": "false",
+                      "client_order_id": cid}), px
+
+
+def _await_fill_or_wait(s, oid, timeout):
+    """Wait up to `timeout` seconds for a resting limit entry. Returns the order when it is filled or
+    cancelled/rejected; returns None while the order is still waiting in the book."""
+    end = time.time() + max(0, timeout)
+    while True:
+        last = _order_by_id(s, oid)
+        state = str(last.get("state") or "").lower()
+        if state in ("closed", "cancelled", "rejected"):
+            return last
+        if time.time() >= end:
+            return None
+        time.sleep(1)
+
+
 def _close_order(s, prod, size, side_num, cid):
     """Market order that only reduces the position (closes part of it)."""
     return _order(s, {"product_id": prod["id"], "size": int(size), "side": "sell" if side_num > 0 else "buy",
@@ -474,6 +513,8 @@ def _recover_placing(s, store, t, msgs):
     if state in ("rejected", "cancelled", "open", "pending"):
         if state in ("rejected", "cancelled"):
             t["delta"] = None
+        else:
+            d["state"] = "pending_entry"                       # a resting limit entry: check it like any pending limit
         _save_trade(store, t)
         return
     # The entry filled but the run stopped before the stop/target were recorded: close it safely.
@@ -519,11 +560,43 @@ def _open_on_delta(s, store, t, msgs):
         tgt_px = _f(t.get("target_price"))
         if stop_px <= 0 or tgt_px <= 0:
             raise DeltaError("The trade has no stop or target price, so no order was sent.")
-        res = _entry_order(s, prod, lots, side_num, d["entry_cid"])
+        limit_entry = limit_entry_mode(s)
+        d["entry_mode"] = "limit" if limit_entry else "market"
+        if limit_entry:
+            entry_px = _f(t.get("entry_price"))
+            try:
+                res, limit_px = _entry_limit_order(s, prod, lots, side_num, entry_px, d["entry_cid"])
+            except DeltaError as exc:
+                _not_entered(s, store, t, msgs,
+                             f"The post-only limit entry at ${entry_px:,.2f} was not accepted ({exc}). "
+                             "The price had already moved past it, so the order would have paid the taker fee.")
+                return
+            d["limit_price"] = limit_px
+        else:
+            res = _entry_order(s, prod, lots, side_num, d["entry_cid"])
         entry_sent = True
         d["entry_order_id"] = res.get("id")
         _save_trade(store, t)
-        filled = _await_fill(s, d["entry_order_id"])
+        if limit_entry:
+            filled = _await_fill_or_wait(s, d["entry_order_id"], LIMIT_ENTRY_WAIT)
+            if filled is None:                                # still resting in the book
+                d.update(state="pending_entry", entry_placed_at=pd.Timestamp.now(tz="UTC").isoformat())
+                _save_trade(store, t)
+                _alert(msgs, f"Delta {ENV_LABEL[env]}: limit {t.get('side')} entry waiting at ${d['limit_price']:,.2f}",
+                       f"{lots} lot {t.get('side')} post-only limit order is resting in the book at "
+                       f"${d['limit_price']:,.2f} (paper entry ${_f(t.get('entry_price')):,.2f}). It pays the maker fee.\n"
+                       "When the price comes to it and it fills, Voroa places the stop and the target. If the paper "
+                       "trade closes first, Voroa cancels the order.",
+                       priority=4, tags=["hourglass"])
+                return
+            st = str(filled.get("state") or "").lower()
+            if st != "closed":
+                _not_entered(s, store, t, msgs,
+                             f"Delta cancelled the post-only limit entry at ${_f(d.get('limit_price')):,.2f} "
+                             f"(state: {st}). The price did not wait for the order, so no position was opened.")
+                return
+        else:
+            filled = _await_fill(s, d["entry_order_id"])
         fill_px = _f(filled.get("average_fill_price"), _f(filled.get("limit_price")))
         d["entry_fill_price"] = fill_px or _f(t.get("entry_price"))
         stop_o, stop_rounded = _place_stop(s, prod, lots, side_num, stop_px, d["stop_cid"])
@@ -548,6 +621,145 @@ def _open_on_delta(s, store, t, msgs):
             _fail(s, store, t, msgs, str(exc), close_position=False)
         else:
             _fail(s, store, t, msgs, str(exc), close_position=True)
+
+
+def _not_entered(s, store, t, msgs, text):
+    """The limit entry did not fill: no position exists on Delta and the trade stays on paper only."""
+    d = t["delta"]
+    env = d.get("env") or _creds(s)[2]
+    d.update(state="not_entered", closed=True, closed_at=pd.Timestamp.now(tz="UTC").isoformat(), note=str(text))
+    _save_trade(store, t)
+    _alert(msgs, f"Delta {ENV_LABEL[env]}: limit entry not filled - paper only",
+           f"{text}\n\nNo position was opened on Delta for this trade. The paper trade stays as it is.")
+
+
+def _finish_late_fill(s, store, t, msgs):
+    """The limit entry filled after the paper trade had already closed: close that position at the market."""
+    d = t["delta"]
+    env = d.get("env") or _creds(s)[2]
+    uid = t.get("uid") or f"id{t.get('id')}"
+    side_num = int(t.get("side_num") or 0)
+    prod = btcusd(s)
+    pid = d.get("product_id") or prod["id"]
+    try:
+        pos = _position(s, pid)
+        if pos:
+            res = _close_order(s, prod, abs(pos), side_num, _cid(uid, "x"))
+            _await_fill(s, res.get("id"))
+    except Exception as exc:                                  # noqa: BLE001
+        if d.get("close_error") != str(exc):
+            d["close_error"] = str(exc)
+            _save_trade(store, t)
+            _alert(msgs, f"Delta {ENV_LABEL[env]}: could not close the late limit fill",
+                   f"{exc}\n\nThe limit entry filled after the paper trade had already closed, and the position "
+                   f"could not be closed. Close it in your Delta {ENV_LABEL[env]} app. "
+                   "Voroa will try again on its next pass.")
+        return
+    d.update(state="closed", closed=True, closed_at=pd.Timestamp.now(tz="UTC").isoformat())
+    d.pop("close_error", None)
+    _save_trade(store, t)
+    _alert(msgs, f"Delta {ENV_LABEL[env]}: late limit fill closed",
+           f"The limit entry at ${_f(d.get('entry_fill_price') or d.get('limit_price')):,.2f} filled after the paper "
+           "trade had already closed. Voroa closed that position at the market on Delta. "
+           "No position remains from this trade.", priority=4, tags=["white_check_mark"])
+
+
+def _drop_pending_entry(s, store, t, msgs):
+    """The paper trade closed while the limit entry was still resting: cancel the order (close a late fill)."""
+    d = t["delta"]
+    env = d.get("env") or _creds(s)[2]
+    uid = t.get("uid") or f"id{t.get('id')}"
+    side_num = int(t.get("side_num") or 0)
+    prod = btcusd(s)
+    pid = d.get("product_id") or prod["id"]
+    _cancel(s, pid, d.get("entry_order_id"))
+    try:
+        pos = _position(s, pid)                               # the cancel can lose a race with a fill
+    except Exception as exc:                                  # noqa: BLE001
+        if d.get("close_error") != str(exc):
+            d["close_error"] = str(exc)
+            _save_trade(store, t)
+            _alert(msgs, f"Delta {ENV_LABEL[env]}: could not check the position after cancelling the limit entry",
+                   f"{exc}\n\nCheck your Delta {ENV_LABEL[env]} app. Voroa will try again on its next pass.")
+        return
+    if not pos:
+        _not_entered(s, store, t, msgs,
+                     f"The paper trade closed before the limit entry at ${_f(d.get('limit_price')):,.2f} filled. "
+                     "The limit order was cancelled and no position was opened on Delta.")
+        return
+    try:
+        res = _close_order(s, prod, abs(pos), side_num, _cid(uid, "x"))
+        _await_fill(s, res.get("id"))
+    except Exception as exc:                                  # noqa: BLE001
+        if d.get("close_error") != str(exc):
+            d["close_error"] = str(exc)
+            _save_trade(store, t)
+            _alert(msgs, f"Delta {ENV_LABEL[env]}: could not close the limit entry that filled just now",
+                   f"{exc}\n\nThe paper trade closed, but the limit entry filled just before it was cancelled. "
+                   f"Close the position in your Delta {ENV_LABEL[env]} app. Voroa will try again on its next pass.")
+        return
+    d.update(state="closed", closed=True, closed_at=pd.Timestamp.now(tz="UTC").isoformat())
+    d.pop("close_error", None)
+    _save_trade(store, t)
+    _alert(msgs, f"Delta {ENV_LABEL[env]}: limit entry filled just before the cancel",
+           f"The limit entry at ${_f(d.get('limit_price')):,.2f} filled while the paper trade was closing. "
+           "Voroa cancelled nothing (the order was already filled) and closed the position at the market on Delta.",
+           priority=4, tags=["white_check_mark"])
+
+
+def _check_pending_entry(s, store, t, msgs):
+    """A limit entry is resting in the book on Delta. When it fills, add the stop and the target.
+    If the paper trade has closed in the meantime, cancel the order (or close a late fill)."""
+    d = t["delta"]
+    env = d.get("env") or _creds(s)[2]
+    side_num = int(t.get("side_num") or 0)
+    lots = max(1, int(d.get("lots") or 1))
+    prod = btcusd(s)
+    pid = d.get("product_id") or prod["id"]
+    d["product_id"] = pid
+    status = t.get("status")
+    try:
+        o = _order_by_id(s, d.get("entry_order_id"))
+    except Exception as exc:                                  # noqa: BLE001 - try again next pass
+        msg = f"limit entry check failed: {exc}"
+        if d.get("last_sync_error") != msg:
+            d["last_sync_error"] = msg
+            _save_trade(store, t)
+        return
+    state = str(o.get("state") or "").lower()
+    if state == "closed":
+        d["entry_fill_price"] = _f(o.get("average_fill_price"), _f(o.get("limit_price"), _f(t.get("entry_price"))))
+        _save_trade(store, t)
+        if status != "OPEN":
+            _finish_late_fill(s, store, t, msgs)
+            return
+        try:
+            stop_o, stop_rounded = _place_stop(s, prod, lots, side_num, _f(t.get("stop_price")), d.get("stop_cid"))
+            d["stop_order_id"], d["stop_price"] = stop_o.get("id"), stop_rounded
+            _save_trade(store, t)
+            tgt_o, tgt_rounded = _place_target(s, prod, lots, side_num, _f(t.get("target_price")), d.get("tgt_cid"))
+            d["target_order_id"], d["target_price"] = tgt_o.get("id"), tgt_rounded
+        except Exception as exc:                              # noqa: BLE001
+            _fail(s, store, t, msgs,
+                  f"The limit entry filled, but the stop or target could not be placed: {exc}", close_position=True)
+            return
+        d.update(state="open", opened_at=pd.Timestamp.now(tz="UTC").isoformat())
+        _save_trade(store, t)
+        _alert(msgs, f"Delta {ENV_LABEL[env]}: limit {t.get('side')} entry filled, {lots} lot",
+               f"The limit entry filled at about ${d['entry_fill_price']:,.2f} "
+               f"(paper ${_f(t.get('entry_price')):,.2f}).\n"
+               f"Stop ${d['stop_price']:,.2f} and target ${d['target_price']:,.2f} are placed on Delta.\n"
+               + ("Voroa moves the stop and closes the parts by itself from here (Demo = fake money)." if env == "demo"
+                  else "Voroa moves the stop and closes the parts by itself from here."),
+               priority=5, tags=["rocket"])
+        return
+    if state in ("rejected", "cancelled"):
+        _not_entered(s, store, t, msgs,
+                     f"Delta cancelled the limit entry order at ${_f(d.get('limit_price')):,.2f} (state: {state}). "
+                     "The price did not come back to the entry price, so no position was opened.")
+        return
+    if status == "CLOSED":
+        _drop_pending_entry(s, store, t, msgs)
 
 
 def _do_partial(s, store, t, msgs):
@@ -737,8 +949,12 @@ def _sync_trade(s, store, t, msgs):
     if state == "placing":
         _recover_placing(s, store, t, msgs)
         return
-    if state == "error":
+    if state in ("error", "not_entered"):
         return
+    if state == "pending_entry":
+        _check_pending_entry(s, store, t, msgs)
+        if str((t.get("delta") or {}).get("state") or "") != "open" or status != "OPEN":
+            return
     if status == "OPEN":
         if t.get("partial_done") and not d.get("partial_done") and not d.get("partial_started"):
             _do_partial(s, store, t, msgs)

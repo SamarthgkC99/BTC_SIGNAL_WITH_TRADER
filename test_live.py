@@ -650,6 +650,178 @@ chk("before 1:1 the structure stop still closes the whole lot",
     and not tr4.get("partial_done"),
     f"{tr4.get('exit_reason')} @ {tr4.get('exit_price')}")
 
+# ---------------------------------------------------------------- Delta limit entry (fake exchange)
+import delta as _delta
+
+
+class _FakeDelta:
+    """In-memory stand-in for the Delta REST API: orders and one net position."""
+
+    def __init__(self):
+        self.orders, self.next_id, self.position, self.calls = {}, 5000, 0, []
+        self.limit_behavior = "rest"          # "rest" | "fill" | "refuse"
+
+    def __call__(self, s, method, path, query=None, body=None, timeout=15, _env=None, _use_env=True):
+        method = method.upper()
+        self.calls.append((method, path, dict(body or {})))
+        b = dict(body or {})
+        if method == "POST" and path == "/v2/orders":
+            oid = self.next_id
+            self.next_id += 1
+            o = dict(b, id=oid, state="open")
+            size = int(b.get("size") or 0)
+            sign = size if b.get("side") == "buy" else -size
+            if b.get("order_type") == "market_order" and b.get("stop_order_type") != "stop_loss_order":
+                o["state"], o["average_fill_price"] = "closed", "100.0"
+                self.position += sign
+            elif b.get("order_type") == "limit_order" and b.get("reduce_only") == "false":
+                if self.limit_behavior == "refuse":
+                    raise _delta.DeltaError("post_only order would immediately match")
+                if self.limit_behavior == "fill":
+                    o["state"], o["average_fill_price"] = "closed", b.get("limit_price")
+                    self.position += sign
+            self.orders[oid] = o
+            return dict(o)
+        if method == "GET" and path.startswith("/v2/orders/"):
+            oid = int(path.rsplit("/", 1)[-1])
+            if oid not in self.orders:
+                raise _delta.DeltaError("Order not found")
+            return dict(self.orders[oid])
+        if method == "DELETE" and path == "/v2/orders":
+            o = self.orders.get(int(b.get("id") or 0))
+            if o and o.get("state") == "open":
+                o["state"] = "cancelled"
+            return {}
+        if method == "GET" and path == "/v2/positions/margined":
+            return [{"size": self.position}] if self.position else []
+        if method == "GET" and path == "/v2/orders":
+            return [dict(o) for o in self.orders.values() if o.get("state") == "open"]
+        raise AssertionError(f"unexpected Delta call {method} {path}")
+
+    def fill(self, oid):
+        o = self.orders[int(oid)]
+        o["state"], o["average_fill_price"] = "closed", o.get("limit_price")
+        self.position += int(o["size"]) * (1 if o.get("side") == "buy" else -1)
+
+
+class _FakeStore:
+    def __init__(self, trade):
+        self.data = {"state": {"trades": [trade]}}
+
+    def read(self, key):
+        return self.data.get(key)
+
+    def write(self, key, obj):
+        self.data[key] = obj
+
+
+DS = dict(S, delta_api_key="k", delta_api_secret="secret", delta_env="demo", delta_enabled=True,
+          delta_enabled_at="2026-12-01T00:00:00+00:00", delta_entry_mode="limit")
+
+
+def _delta_trade(side_num=1):
+    return {"id": 1, "uid": "t1", "status": "OPEN", "side": "BUY" if side_num > 0 else "SELL",
+            "side_num": side_num, "entry_price": 100.3, "stop_price": 95.0, "target_price": 107.5,
+            "lots": 1, "partial_done": False, "trail_after_1r": False, "trigger": "auto",
+            "entry_time": "2026-12-24T14:00:00+00:00"}
+
+
+def _posts(fake):
+    return [b for m, p, b in fake.calls if m == "POST" and p == "/v2/orders"]
+
+
+_orig_request, _orig_btcusd, _orig_wait = _delta._request, _delta.btcusd, _delta.LIMIT_ENTRY_WAIT
+_delta.btcusd = lambda s, use_cache=True: {"id": 27, "tick_size": 0.5, "contract_value": 0.001}
+_delta.LIMIT_ENTRY_WAIT = 0
+try:
+    f1 = _FakeDelta()
+    _delta._request = f1
+    t1 = _delta_trade(1)
+    st1, m1 = _FakeStore(t1), []
+    _delta._open_on_delta(DS, st1, t1, m1)
+    d1 = t1["delta"]
+    chk("limit entry: the entry is a post-only limit at the paper entry price (BUY rounds down) and waits in the book",
+        d1["state"] == "pending_entry" and _posts(f1)[0]["order_type"] == "limit_order"
+        and _posts(f1)[0]["post_only"] == "true" and _posts(f1)[0]["limit_price"] == "100.0"
+        and not d1.get("stop_order_id") and not d1.get("target_order_id"),
+        f"{d1.get('state')} {_posts(f1)[0].get('limit_price')}")
+    f1.fill(d1["entry_order_id"])
+    _delta._sync_trade(DS, st1, t1, m1)
+    chk("a filled limit entry gets its reduce-only stop and its reduce-only limit target at once",
+        d1["state"] == "open" and f1.orders[int(d1["stop_order_id"])]["stop_order_type"] == "stop_loss_order"
+        and f1.orders[int(d1["stop_order_id"])]["reduce_only"] == "true"
+        and f1.orders[int(d1["target_order_id"])]["order_type"] == "limit_order"
+        and f1.orders[int(d1["target_order_id"])]["reduce_only"] == "true"
+        and abs(float(d1["stop_price"]) - 95.0) < 1e-9 and abs(float(d1["target_price"]) - 107.5) < 1e-9,
+        f"{d1.get('state')} stop {d1.get('stop_price')} target {d1.get('target_price')}")
+
+    f2 = _FakeDelta()
+    _delta._request = f2
+    t2 = _delta_trade(-1)
+    st2, m2 = _FakeStore(t2), []
+    _delta._open_on_delta(DS, st2, t2, m2)
+    d2 = t2["delta"]
+    chk("limit entry SELL: post-only limit rounds UP and rests in the book",
+        d2["state"] == "pending_entry" and _posts(f2)[0]["side"] == "sell"
+        and _posts(f2)[0]["limit_price"] == "100.5", f"{d2.get('state')} {_posts(f2)[0].get('limit_price')}")
+    t2["status"] = "CLOSED"
+    _delta._sync_trade(DS, st2, t2, m2)
+    chk("if the paper trade closes first, the waiting limit is cancelled and no position is left open",
+        d2["state"] == "not_entered" and f2.orders[int(d2["entry_order_id"])]["state"] == "cancelled"
+        and f2.position == 0 and d2.get("closed") is True, d2.get("state"))
+
+    f3 = _FakeDelta()
+    f3.limit_behavior = "refuse"
+    _delta._request = f3
+    t3 = _delta_trade(1)
+    st3, m3 = _FakeStore(t3), []
+    _delta._open_on_delta(DS, st3, t3, m3)
+    chk("a post-only entry that would take liquidity is refused: paper only, no position, no stop, no target",
+        t3["delta"]["state"] == "not_entered" and f3.position == 0
+        and not any(b.get("stop_order_type") or b.get("reduce_only") == "true" for b in _posts(f3)),
+        t3["delta"].get("state"))
+    n_before = len(f3.calls)
+    t3["partial_done"] = True
+    _delta._sync_trade(DS, st3, t3, m3)
+    chk("a trade that was not entered on Delta never gets a partial close or another order",
+        len(f3.calls) == n_before, f"{len(f3.calls) - n_before} new call(s)")
+
+    f4 = _FakeDelta()
+    _delta._request = f4
+    t4 = _delta_trade(1)
+    st4, m4 = _FakeStore(t4), []
+    _delta._open_on_delta(DS, st4, t4, m4)
+    d4 = t4["delta"]
+    f4.fill(d4["entry_order_id"])
+    t4["status"] = "CLOSED"
+    _delta._sync_trade(DS, st4, t4, m4)
+    chk("a limit that fills after the paper trade closed is closed at the market at once",
+        d4["state"] == "closed" and d4.get("closed") is True and f4.position == 0,
+        f"{d4.get('state')} position {f4.position}")
+
+    f5 = _FakeDelta()
+    _delta._request = f5
+    t5 = _delta_trade(1)
+    st5, m5 = _FakeStore(t5), []
+    _delta._open_on_delta(dict(DS, delta_entry_mode="market"), st5, t5, m5)
+    chk("market mode is unchanged: market entry, then stop and limit target at once",
+        t5["delta"]["state"] == "open" and _posts(f5)[0]["order_type"] == "market_order"
+        and t5["delta"].get("stop_order_id") and t5["delta"].get("target_order_id"),
+        f"{t5['delta'].get('state')} {_posts(f5)[0].get('order_type')}")
+
+    f6 = _FakeDelta()
+    f6.limit_behavior = "fill"
+    _delta._request = f6
+    t6 = _delta_trade(1)
+    st6, m6 = _FakeStore(t6), []
+    _delta._open_on_delta(DS, st6, t6, m6)
+    chk("a limit entry that fills at once (maker) goes straight through to the stop and target",
+        t6["delta"]["state"] == "open" and t6["delta"].get("entry_fill_price") == 100.0
+        and t6["delta"].get("stop_order_id") and t6["delta"].get("target_order_id"),
+        f"{t6['delta'].get('state')} fill {t6['delta'].get('entry_fill_price')}")
+finally:
+    _delta._request, _delta.btcusd, _delta.LIMIT_ENTRY_WAIT = _orig_request, _orig_btcusd, _orig_wait
+
 print(f"\nBUILD: {engine.RULES_BUILD}")
 print("ALL PASS" if all(ROWS) else f"SOME FAILED ({ROWS.count(False)}/{len(ROWS)})")
 sys.exit(0 if all(ROWS) else 1)

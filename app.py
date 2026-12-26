@@ -1580,6 +1580,28 @@ with tab_set:
 
     st.checkbox("Master switch: let Voroa send the orders to Delta by itself for new trades (start with Demo)",
                 value=bool(S.get("delta_enabled")), key="delta_enabled_box", on_change=_delta_switch_changed)
+
+    def _delta_entry_changed():
+        want = "limit" if st.session_state.get("delta_entry_limit_box") else "market"
+        if _save_now(delta_entry_mode=want):
+            S["delta_entry_mode"] = want
+            st.session_state["delta_note"] = (
+                "success", "Delta entry order: " + ("post-only limit (maker fee)." if want == "limit"
+                                                    else "market (taker fee)."))
+        else:
+            st.session_state["delta_entry_limit_box"] = (want != "limit")
+            st.session_state["delta_note"] = ("error", "Could not save the entry order type. Check the Storage connection.")
+
+    st.checkbox("Limit entry: place the entry as a post-only limit order at the paper entry price "
+                "(maker fee 0.02% instead of 0.05% taker)",
+                value=str(S.get("delta_entry_mode") or "market") == "limit",
+                key="delta_entry_limit_box", on_change=_delta_entry_changed)
+    st.caption("With 'Limit entry' ticked, the entry and the target both rest in the order book (maker 0.02% "
+               "each side = about 0.04% for a round trip, plus 18% GST). A limit entry is not always filled: "
+               "the order waits at the paper entry price, and fills only when the price comes back to it. "
+               "If the price runs away, the order is cancelled (post-only never pays the taker fee) and the "
+               "trade stays on paper only. If the paper trade closes first, Voroa cancels the waiting order. "
+               "The stop is still a market order, so a stop-out pays the taker fee (0.05%).")
     _dnote = st.session_state.pop("delta_note", None)
     if _dnote:
         (st.success if _dnote[0] == "success" else st.error)(_dnote[1])
@@ -1651,7 +1673,8 @@ with tab_set:
     for _note in _d_notes[-3:]:
         st.warning(_note)
     st.caption("Orders are sent only for trades opened AFTER the master switch is turned on. Each Delta trade "
-               "gets a market entry, a reduce-only stop and a reduce-only target. At the 1:1 target the 75% "
+               "gets a market entry (or a post-only limit entry when 'Limit entry' is ticked), a reduce-only stop "
+               "and a reduce-only target (a limit order). At the 1:1 target the 75% "
                "part is closed on Delta and the stop of the rest moves to the fee-safe break-even price. "
                "Delta lots are whole contracts (1 lot = 0.001 BTC), so with 1 lot nothing is closed at 1:1: "
                "the stop of the whole lot moves to break-even instead. With 4 lots, 3 are closed and 1 runs. "
