@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: btc-momentum-study
+    name: gold-momentum-study
     runtime: python
     plan: free
     region: singapore

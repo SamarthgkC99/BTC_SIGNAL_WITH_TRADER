@@ -114,7 +114,7 @@ def telegram_bot():
                 if cid not in chats:                          # unknown chat: only tell it its ID
                     try:
                         providers.telegram_send(
-                            token, cid, "BTC trader: add this chat",
+                            token, cid, "Gold trader: add this chat",
                             f"Your chat ID is {cid}.\n\nSend this number to the trader owner. "
                             "After it is added, this chat gets every new signal. "
                             "Any message here then shows the latest status.")
@@ -126,7 +126,7 @@ def telegram_bot():
                     status = engine.status_text(s, state)
                 except Exception as exc:                      # noqa: BLE001
                     status = f"Could not read the trader state: {type(exc).__name__}: {exc}"
-                providers.telegram_send(token, cid, "BTC trader status", status)
+                providers.telegram_send(token, cid, "Gold trader status", status)
         except Exception as exc:                              # noqa: BLE001
             print(f"[bot] {type(exc).__name__}: {exc}", flush=True)
             time.sleep(5)

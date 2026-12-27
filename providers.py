@@ -1,4 +1,4 @@
-"""Public BTC candle providers (no API keys). USDT markets first, USD markets last (Delta perp is USD-quoted).
+"""Public gold candle provider (no API keys): Delta Exchange India XAUTUSD (Tether Gold) perpetual.
 
 Every provider returns the same columns: open_time (UTC), open, high, low, close, volume.
 The last row may be a still-forming candle; callers use signals.closed_only().
@@ -12,15 +12,12 @@ import requests
 
 COLS = ["open_time", "open", "high", "low", "close", "volume"]
 MINUTES = {"5m": 5, "15m": 15, "1h": 60}
-HEADERS = {"User-Agent": "BTC-Momentum-Level-Study/2.0", "Accept": "application/json"}
-BINANCE_BASES = [
-    "https://data-api.binance.vision", "https://api.binance.com", "https://api-gcp.binance.com",
-    "https://api1.binance.com", "https://api2.binance.com", "https://api3.binance.com",
-    "https://api4.binance.com",
-]
+HEADERS = {"User-Agent": "Gold-Momentum-Level-Study/2.0", "Accept": "application/json"}
 TIMEOUT = 8
 DELTA_BASE = "https://api.india.delta.exchange"
 DELTA_RESOLUTION = {"5m": "5m", "15m": "15m", "1h": "1h"}
+GOLD_SYMBOL = "XAUTUSD"
+GOLD_PROVIDER = "Delta Exchange India (XAUTUSD perp)"
 
 
 def _finish(df: pd.DataFrame) -> pd.DataFrame:
@@ -29,10 +26,6 @@ def _finish(df: pd.DataFrame) -> pd.DataFrame:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna(subset=COLS)
     return df.sort_values("open_time").drop_duplicates("open_time").reset_index(drop=True)
-
-
-def _ms(series):
-    return pd.to_datetime(pd.to_numeric(series), unit="ms", utc=True)
 
 
 def _s(series):
@@ -45,85 +38,27 @@ def _get(url, params):
     return r.json()
 
 
-def _binance(base, interval, limit):
-    raw = _get(f"{base}/api/v3/klines", {"symbol": "BTCUSDT", "interval": interval, "limit": limit})
-    df = pd.DataFrame(raw).iloc[:, :6]
-    df.columns = COLS
-    df["open_time"] = _ms(df["open_time"])
-    return _finish(df)
-
-
 def _delta(interval, limit):
-    """Delta Exchange India BTCUSD perpetual (USD-quoted, INR-margined). Up to 2000 candles."""
+    """Delta Exchange India XAUTUSD (Tether Gold) perpetual. Up to 2000 candles."""
     end = int(time.time())
     start = end - min(limit, 2000) * MINUTES[interval] * 60
     data = _get(f"{DELTA_BASE}/v2/history/candles",
-                {"symbol": "BTCUSD", "resolution": DELTA_RESOLUTION[interval], "start": start, "end": end})
-    df = pd.DataFrame(data["result"])                     # newest first: time,o,h,l,c,volume (contracts)
+                {"symbol": GOLD_SYMBOL, "resolution": DELTA_RESOLUTION[interval], "start": start, "end": end})
+    rows = data.get("result") or []
+    if not rows:
+        raise ValueError("Delta returned no XAUTUSD candles")
+    df = pd.DataFrame(rows)                               # newest first: time,o,h,l,c,volume (contracts)
     df = df[["time", "open", "high", "low", "close", "volume"]]
     df["time"] = _s(df["time"])
     return _finish(df.rename(columns={"time": "open_time"}))
 
 
-def _bybit(interval, limit):
-    iv = {"5m": "5", "15m": "15", "1h": "60"}[interval]
-    data = _get("https://api.bybit.com/v5/market/kline",
-                {"category": "spot", "symbol": "BTCUSDT", "interval": iv, "limit": min(limit, 1000)})
-    df = pd.DataFrame(data["result"]["list"]).iloc[:, :6]       # newest first: ts,o,h,l,c,vol
-    df.columns = COLS
-    df["open_time"] = _ms(df["open_time"])
-    return _finish(df)
+# XAUT per lot for the Delta gold contract (0 = size in USD notional instead).
+CONTRACT_SIZE = {GOLD_PROVIDER: 0.001}
 
 
-def _okx(interval, limit):
-    bar = {"5m": "5m", "15m": "15m", "1h": "1H"}[interval]
-    data = _get("https://www.okx.com/api/v5/market/candles",
-                {"instId": "BTC-USDT", "bar": bar, "limit": min(limit, 300)})
-    df = pd.DataFrame(data["data"]).iloc[:, :6]                  # newest first: ts,o,h,l,c,vol
-    df.columns = COLS
-    df["open_time"] = _ms(df["open_time"])
-    return _finish(df)
-
-
-def _kucoin(interval, limit):
-    typ = {"5m": "5min", "15m": "15min", "1h": "1hour"}[interval]
-    end = int(time.time())
-    start = end - limit * MINUTES[interval] * 60
-    data = _get("https://api.kucoin.com/api/v1/market/candles",
-                {"type": typ, "symbol": "BTC-USDT", "startAt": start, "endAt": end})
-    df = pd.DataFrame(data["data"]).iloc[:, :6]                  # time,open,close,high,low,vol
-    df.columns = ["open_time", "open", "close", "high", "low", "volume"]
-    df["open_time"] = _s(df["open_time"])
-    return _finish(df)
-
-
-def _coinbase(interval, limit):
-    sec = MINUTES[interval] * 60
-    raw = _get("https://api.exchange.coinbase.com/products/BTC-USD/candles", {"granularity": sec})
-    df = pd.DataFrame(raw, columns=["open_time", "low", "high", "open", "close", "volume"])
-    df["open_time"] = _s(df["open_time"])
-    return _finish(df)
-
-
-def _kraken(interval, limit):
-    payload = _get("https://api.kraken.com/0/public/OHLC", {"pair": "XBTUSD", "interval": MINUTES[interval]})
-    if payload.get("error"):
-        raise ValueError("; ".join(payload["error"]))
-    res = payload["result"]
-    key = next(k for k in res if k != "last")
-    df = pd.DataFrame(res[key]).iloc[:, [0, 1, 2, 3, 4, 6]]
-    df.columns = COLS
-    df["open_time"] = _s(df["open_time"])
-    return _finish(df)
-
-
-# BTC per lot where the exchange trades fixed-size contracts (0 = size in USD notional instead).
-CONTRACT_SIZE = {"Delta Exchange India (BTCUSD perp)": 0.001}
-
-
-PROVIDER_CHOICES = ["Auto (fallback chain)", "Binance", "Delta Exchange India (BTCUSD perp)", "Bybit", "OKX",
-                    "KuCoin", "Coinbase (USD)", "Kraken (USD)"]
-USD_PROVIDERS = {"Delta Exchange India (BTCUSD perp)", "Coinbase (USD)", "Kraken (USD)"}
+PROVIDER_CHOICES = ["Auto (fallback chain)", GOLD_PROVIDER]
+USD_PROVIDERS = {GOLD_PROVIDER}
 
 
 # USD -> INR. ExchangeRate-API free key (1,500 requests a month, quota resets on the 5th) first;
@@ -174,8 +109,7 @@ def usd_inr_rate(default: float = USD_INR_FALLBACK) -> float:
     return usd_inr_quote(default)[0]
 
 
-# Where this app appears to come from. Delta Exchange India only accepts whitelisted addresses that
-# are located in India, so the page shows the address and its country before a key is created.
+# Where this app appears to come from.
 IP_LOOKUP_URLS = [
     ("ipinfo.io", "https://ipinfo.io/json"),
     ("my-ip.io", "https://api.my-ip.io/v2/ip.json"),
@@ -278,7 +212,7 @@ def telegram_send(token: str, chat_id: str, title: str, message: str):
 
 
 def contract_size(source: str) -> float:
-    """BTC per lot for a candle source that trades fixed contracts, else 0 (USD-notional sizing)."""
+    """XAUT per lot for a candle source that trades fixed contracts, else 0 (USD-notional sizing)."""
     for name, size in CONTRACT_SIZE.items():
         if source == name or str(source).startswith(name):
             return size
@@ -287,15 +221,7 @@ def contract_size(source: str) -> float:
 
 def _groups(interval, limit):
     return {
-        "Binance": [(f"Binance Spot ({b.split('//')[1]})", "USDT", lambda b=b: _binance(b, interval, limit))
-                    for b in BINANCE_BASES],
-        "Delta Exchange India (BTCUSD perp)": [("Delta Exchange India (BTCUSD perp)", "USD",
-                                                 lambda: _delta(interval, limit))],
-        "Bybit": [("Bybit Spot", "USDT", lambda: _bybit(interval, limit))],
-        "OKX": [("OKX Spot", "USDT", lambda: _okx(interval, limit))],
-        "KuCoin": [("KuCoin Spot", "USDT", lambda: _kucoin(interval, limit))],
-        "Coinbase (USD)": [("Coinbase Exchange", "USD", lambda: _coinbase(interval, limit))],
-        "Kraken (USD)": [("Kraken Spot", "USD", lambda: _kraken(interval, limit))],
+        GOLD_PROVIDER: [(GOLD_PROVIDER, "USD", lambda: _delta(interval, limit))],
     }
 
 
@@ -312,23 +238,17 @@ def fetch_candles(interval: str, limit: int, allow_usd: bool = True,
         chain = [provider] + ([g for g in groups if g != provider] if fallback else [])
     else:
         chain = list(groups)
-    attempts = []
+    errors = []
+    allow_usd = True                     # every gold source is USD quoted; the switch is kept for the caller
     for name in chain:
         if name in USD_PROVIDERS and not allow_usd and name != provider:
             continue
-        attempts += groups[name]
-    errors, skip_binance = [], False
-    for label, quote, fn in attempts:
-        if skip_binance and label.startswith("Binance"):
-            continue
-        try:
-            df = fn()
-            if len(df) < 50:
-                raise ValueError(f"only {len(df)} usable candles")
-            return df.tail(limit).reset_index(drop=True), label, quote, errors
-        except Exception as exc:                                  # noqa: BLE001 - report and fall through
-            errors.append(f"{label}: {type(exc).__name__}: {exc}")
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            if label.startswith("Binance") and status in (403, 451):
-                skip_binance = True                               # region block applies to every Binance host
+        for label, quote, fn in groups[name]:
+            try:
+                df = fn()
+                if len(df) < 50:
+                    raise ValueError(f"only {len(df)} usable candles")
+                return df.tail(limit).reset_index(drop=True), label, quote, errors
+            except Exception as exc:                                  # noqa: BLE001 - report and fall through
+                errors.append(f"{label}: {type(exc).__name__}: {exc}")
     raise RuntimeError("All selected public candle providers failed. " + " | ".join(errors[-10:]))

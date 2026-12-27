@@ -15,7 +15,7 @@ import requests
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 CREDS_FILE = os.path.join(DATA_DIR, "creds.json")
-PREFIX = "btc:"
+PREFIX = "gold:"
 
 
 def _norm_url(url: str) -> str:

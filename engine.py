@@ -54,7 +54,7 @@ import signals
 from signals import INTERVAL_MIN, SIDE_LABEL, in_trade_window
 
 DEFAULT_SETTINGS = dict(
-    initial_balance=5000.0, lot_usd=20.0, size_lots=1, fee_pct=0.0, usd_inr=0.0,
+    initial_balance=5000.0, lot_usd=20.0, size_lots=10, fee_pct=0.0, usd_inr=0.0,
     window_lane="RUNNING", test_lane="STOPPED", sleep_outside_window=False,   # test_lane: legacy TEST trades only
     max_hold_bars=0,
     allow_usd_fallback=False, allowed_origins="Both",
@@ -297,7 +297,7 @@ def needs_awake(s, state, now_utc=None):
 
 
 def usd_ok(s, quote):
-    return quote == "USDT" or bool(s.get("allow_usd_fallback")) or s.get("provider") in providers.USD_PROVIDERS
+    return True                     # gold data is always USD quoted; there is no other currency
 
 
 def is_single(s):
@@ -602,7 +602,7 @@ def build_trade(trade_id, s, side, pattern, origin, invalidated, level_time_iso,
                 event_open_time_iso, entry_time_iso, entry, source, mode, trigger="auto",
                 stop_price=None, target_price=None):
     entry = float(entry)
-    # A source that trades fixed contracts (Delta's BTCUSD perpetual: 1 lot = 0.001 BTC) is sized by
+    # Gold trades fixed contracts (Delta's XAUTUSD perpetual: 1 lot = 0.001 XAUT) and is sized by
     # a lot count, exactly like the exchange's own quantity box. The stored lot_usd becomes the
     # traded notional, so the simulated fee follows the real position size.
     contract = providers.contract_size(source)
@@ -989,7 +989,7 @@ def signal_message(state, s, info):
     elif trade.get("status") == "OPEN":
         lines += [f"Trader: OPEN - {trade.get('side')} {int(trade.get('lots') or 1)} lot at ${float(trade.get('entry_price') or 0):,.2f}",
                   f"Stop: ${float(trade.get('stop_price') or 0):,.2f} - Target: ${float(trade.get('target_price') or 0):,.2f}",
-                  "Place this in Delta now."]
+                  "Paper trade only. No order is placed."]
     else:
         rate = _usd_inr(s)
         net = float(trade.get("pnl_usd") or 0)
@@ -1002,7 +1002,7 @@ def status_text(s, state):
     """Plain-text status for a Telegram reply. Easy to read on a phone."""
     now = pd.Timestamp.now(tz=signals.IST)
     rate = _usd_inr(s)
-    out = ["BTC TRADER STATUS", now.strftime("%d %b %Y, %I:%M %p IST"), "", "LATEST SIGNAL (today)"]
+    out = ["GOLD TRADER STATUS", now.strftime("%d %b %Y, %I:%M %p IST"), "", "LATEST SIGNAL (today)"]
     sig = state.get("last_signal")
     if not sig:
         out.append("None. No level made today has fired a valid signal.")
@@ -1071,7 +1071,7 @@ def notify_changes(s, prior, state):
                         f"Booked: {money}" + (f" (${pnet:+,.2f})" if rate else "") + "\n"
                         f"The rest ({100 - pct_close:g}%) runs to ${float(t.get('target_price') or 0):,.2f} "
                         f"with the stop moved to the entry ${float(t.get('entry_price') or 0):,.2f}.\n"
-                        f"On Delta: close {pct_close:g}% of the position.")
+                        f"Paper trade only (no order is placed): close {pct_close:g}% of the position.")
                 send(f"{side} 1:1 hit: close {pct_close:g}% now", body,
                                       priority=5, tags=["moneybag"])
             elif t.get("status") == "OPEN":
@@ -1081,10 +1081,10 @@ def notify_changes(s, prior, state):
                 rupees = rate * entry * float(t.get("qty") or 0) if rate else 0.0
                 stop_px, target_px = t.get("stop_price"), t.get("target_price")
                 body = (f"Entry ${entry:,.2f} · level ${level:,.2f}\n"
-                        f"{lots} lot (0.001 BTC each)" + (f" · about ₹{rupees:,.0f}" if rupees else "") + "\n"
+                        f"{lots} lot (0.001 XAUT each)" + (f" · about ₹{rupees:,.0f}" if rupees else "") + "\n"
                         + (f"Stop ${float(stop_px):,.2f} · target ${float(target_px):,.2f}"
                            f" ({float(t.get('tp_rr') or 1):g}:1)\n" if stop_px and target_px else "")
-                        + f"Place this in Delta: {side}, {lots} lot.\n"
+                        + f"Paper trade only: {side}, {lots} lot. No order is placed.\n"
                         "It closes at 11:00 pm IST, at the stop, at the target, or on the opposite signal.")
                 send(f"{side} now: {lots} lot at ${entry:,.0f}", body,
                                       priority=5, tags=["rotating_light"])
@@ -1095,7 +1095,7 @@ def notify_changes(s, prior, state):
                 body = (f"Exit ${exit_px:,.2f} · {_friendly_reason(t.get('exit_reason'))}\n"
                         f"Net after fees: {money}" + (f" (${net:+,.2f})" if rate else "")
                         + (" · includes the part booked at 1:1" if t.get("partial_done") else "") + "\n"
-                        "Close the position in Delta if you still hold it.")
+                        "Paper trade only. No order is placed.")
                 send(f"{side} closed: {money}", body,
                                       priority=4, tags=["white_check_mark"])
             else:

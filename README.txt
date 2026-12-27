@@ -1,5 +1,5 @@
-BTC Momentum-Level Study + Demo (paper) Trader
-==============================================
+Gold (XAUTUSD) Momentum-Level Study + Demo (paper) Trader
+=========================================================
 Simulation only. No real orders, no exchange accounts, no trading credentials.
 
 Files
@@ -7,7 +7,7 @@ Files
   app.py        Streamlit page: Study | Live P&L | Trading activity | Settings
   signals.py    Signal engine (your original logic + the fixes)
   engine.py     Paper-trading rules, P&L, summaries
-  providers.py  Public candle APIs: Binance -> (Delta India BTCUSD perp, Coinbase, Kraken = USD) -> Bybit -> OKX -> KuCoin
+  providers.py  Public gold candles: Delta Exchange India XAUTUSD (Tether Gold) perpetual, no key or account
   store.py      Upstash Redis (REST) or local JSON-file fallback
   render.yaml   Render blueprint (free plan, Singapore region)
 
@@ -104,10 +104,10 @@ Trading rules (all editable in Settings)
     at the latest price with exit reason ORIGIN_FIX. A strong-close trade is never touched: it
     is allowed to sit against the origin, because its side comes from the pattern.
   * Sizing and exits. Entry at the signal candle's close (live price for a startup catch-up and
-    the Force button). Lot $20 notional, initial balance $5,000. On Delta Exchange India data
-    (BTCUSD perpetual) the trade is sized by a lot quantity instead, the same as the exchange's
-    own quantity box: 1 lot = 0.001 BTC (about $59 at $59,000), 10 lots = 0.01 BTC. The simulated
-    fee and P&L use that real notional. Other providers keep the USD-notional size. There is no stop-loss, no
+    the Force button). Initial balance $5,000. Gold data is Delta Exchange India XAUTUSD, so the
+    trade is sized by a lot quantity, the same as the exchange's quantity box: 1 lot = 0.001 XAUT
+    (about $3.6 at $3,600), 10 lots = 0.01 XAUT (the default). The simulated fee and P&L use that
+    real notional. There is no stop-loss, no
     take-profit and no moving-average exit: a position is held until the opposite signal (a flip,
     reason REVERSED), the 23:00 IST close (WINDOW_END), the end of a Force trading hours session
     (FORCE_END), a manual Stop (STOPPED), or the optional time exit (Max holding candles, default
@@ -152,14 +152,12 @@ Force trade now (the unlimited test lane)
   reason and places nothing.
 
 Price provider (sidebar)
-  Auto chain, or choose Binance / Delta Exchange India (BTCUSD perp) / Bybit / OKX / KuCoin /
-  Coinbase (USD) / Kraken (USD).
-  A named provider is tried first; tick "fall back" to let the others take over if it fails.
+  The only source is Delta Exchange India XAUTUSD (Tether Gold) perpetual: public candles, no API
+  key and no account, USD-quoted, up to 2000 candles per request.
   'Apply these study settings + provider to the trader' saves them for the background worker.
-  Delta Exchange India (BTCUSD perpetual, public candles, no API key or account): USD-quoted and
-  INR-margined, up to 2000 candles per request. Fees are 0.05% taker and 0.02% maker per side on
-  the notional, plus 18% GST (0.059% / 0.0236% per side) - enter that in 'Fee per side (%)' in
-  Settings if you want Delta's costs in the paper P&L.
+  Fees are 0.05% taker and 0.02% maker per side on the notional, plus 18% GST (0.059% / 0.0236%
+  per side) - enter that in 'Fee per side (%)' in Settings if you want Delta's costs in the paper
+  P&L. Paper trading only: the app never places an order on any exchange.
 
 Event rules (sidebar)
   Improved (default: stricter invalidation, one event per candle, cooldown 6) or Legacy (first version, cooldown 3).
@@ -175,7 +173,7 @@ INR display + automatic USD -> INR capturer
   page re-captures it if the stored rate is more than an hour old. Settings shows the rate and
   when it was captured, with a 'Refresh rate now' button.
   Pin a rate in Settings ('USD -> INR rate', 0 = auto-captured) so the rupees stop moving.
-  BTC prices, entry/exit prices and fees stay in USD.
+  Gold prices, entry/exit prices and fees stay in USD.
 
 Reset the demo account to any balance
   Settings -> 'Reset demo account': type any starting balance in rupees for that reset. The

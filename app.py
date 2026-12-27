@@ -12,7 +12,7 @@ import signals
 import store as storemod
 from signals import IST, INTERVAL_MIN, SIDE_LABEL, Params, in_trade_window
 
-st.set_page_config(page_title="BTC Momentum-Level Study", layout="wide", initial_sidebar_state="auto")
+st.set_page_config(page_title="Gold Momentum-Level Study", layout="wide", initial_sidebar_state="auto")
 st.markdown("""
 <style>
 .stApp {
@@ -302,8 +302,8 @@ with st.sidebar:
     provider_fallback = st.checkbox("If it fails, fall back to the other providers",
                                     value=bool(S["provider_fallback"]))
     if provider.startswith("Delta"):
-        st.caption("Delta Exchange India BTCUSD perpetual: **0.05% taker / 0.02% maker per side** on the notional, "
-                   "plus 18% GST. Set 'Fee per side' to 0.059 (taker) or 0.0236 (maker) to include it in the paper P&L.")
+        st.caption("Delta Exchange India XAUTUSD (Tether Gold) perpetual: **0.05% taker / 0.02% maker per side** "
+                   "on the notional, plus 18% GST. Set 'Fee per side' to 0.059 (taker) or 0.0236 (maker) to include it in the paper P&L.")
     study_values = dict(interval=interval, bars=bars, atr_period=atr_period, impulse_atr=impulse_atr,
                         wick_body_ratio=wick_body_ratio, close_edge_pct=close_edge_pct,
                         min_spacing_atr=min_spacing_atr, forward_bars=forward_bars, cooldown_bars=cooldown_bars,
@@ -331,7 +331,7 @@ if refresh:
 
 data_ok, fetch_error = True, None
 try:
-    with st.spinner("Loading public BTC candles with API fallback…"):
+    with st.spinner("Loading public gold candles with API fallback…"):
         df, data_source, quote_currency, provider_errors = fetch_klines(interval, bars, provider, provider_fallback)
 except Exception as exc:                                        # noqa: BLE001
     data_ok, fetch_error = False, str(exc)
@@ -348,7 +348,7 @@ if data_ok:
 else:
     events, levels, live_price = pd.DataFrame(), [], None
 
-st.title("BTC Momentum-Level Historical Study")
+st.title("Gold Momentum-Level Historical Study")
 st.caption("Educational research + demo (paper) trading only • No real orders • No credentials for any exchange • Public market data")
 
 tab_study, tab_pnl, tab_act, tab_set = st.tabs(["📈 Study", "💰 Live P&L", "🧾 Trading activity", "⚙️ Settings"])
@@ -357,7 +357,7 @@ tab_study, tab_pnl, tab_act, tab_set = st.tabs(["📈 Study", "💰 Live P&L", "
 def study_fragment():
     data_ok, fetch_error = True, None
     try:
-        with st.spinner("Loading public BTC candles with API fallback…"):
+        with st.spinner("Loading public gold candles with API fallback…"):
             df, data_source, quote_currency, provider_errors = fetch_klines(interval, bars, provider, provider_fallback)
     except Exception as exc:
         data_ok, fetch_error = False, str(exc)
@@ -492,13 +492,13 @@ def study_fragment():
                 f"never opens anything.")
         show_df(view)
         st.download_button("Download event-study CSV (IST)", data=view.to_csv(index=False).encode("utf-8"),
-                           file_name="btc_momentum_level_events_ist.csv", mime="text/csv")
+                           file_name="gold_momentum_level_events_ist.csv", mime="text/csv")
         st.subheader("Descriptive outcomes by observed pattern")
         show_df(signals.summarize(events).round(4),
                 ["pattern", "events", "avg_dir_return_pct", "dir_win_rate_pct", "avg_future_high_excursion_pct"],
                 compact)
     st.warning("Research prototype. Outcomes are descriptive, exclude fees/slippage/funding, and do not prove an edge. "
-               "Fallbacks may switch from BTC/USDT to BTC/USD, which is labelled.")
+               "Gold candles come from Delta Exchange India XAUTUSD perpetual (public data, no key or account).")
 
 
 # ================================================================= OPEN TRADE LEVELS HELPER (copy for TradingView)
@@ -632,7 +632,7 @@ def levels_fragment():
 # ================================================================= STUDY TAB
 with tab_study:
     st.subheader("Historical price and candidate momentum-origin levels (IST)")
-    st.caption("Live chart from TradingView (Delta Exchange India BTC perpetual). Tools are on the chart toolbar.")
+    st.caption("Live chart from TradingView (Delta Exchange India XAUTUSD gold perpetual). Tools are on the chart toolbar.")
     tv_height = 380 if compact else 650
     tv_html = """
         <div class="tradingview-widget-container" style="height:TVHpx;width:100%;">
@@ -641,7 +641,7 @@ with tab_study:
           <script type="text/javascript">
             new TradingView.widget({
               "autosize": true,
-              "symbol": "DELTAIN:BTCUSD.P",
+              "symbol": "DELTAIN:XAUTUSD.P",
               "interval": "5",
               "timezone": "Asia/Kolkata",
               "theme": "dark",
@@ -667,7 +667,7 @@ with tab_study:
 def pnl_fragment():
     data_ok, fetch_error = True, None
     try:
-        with st.spinner("Loading public BTC candles with API fallback…"):
+        with st.spinner("Loading public gold candles with API fallback…"):
             df, data_source, quote_currency, provider_errors = fetch_klines(interval, bars, provider, provider_fallback)
     except Exception as exc:
         data_ok, fetch_error = False, str(exc)
@@ -1057,7 +1057,7 @@ def pnl_fragment():
         cfig.update_layout(template="plotly_dark", height=260 if compact else 340, yaxis_title="Balance (INR)",
                            xaxis_title="Time (IST)", margin=dict(l=10, r=10, t=20, b=10),
                            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-                           uirevision="btc-equity-curve")
+                           uirevision="gold-equity-curve")
         st.plotly_chart(cfig, width="stretch")
         td = engine.trades_df(state, mode)
         st.subheader("Open positions")
@@ -1161,13 +1161,12 @@ with tab_set:
     st.subheader("Demo trader settings")
     with st.form("trade_settings"):
         c1, c2 = st.columns(2)
-        lot_usd = c1.number_input("Lot size (USD notional) — other providers", 1.0, 100000.0,
+        lot_usd = c1.number_input("Lot size (USD notional — used only if no fixed contract size)", 1.0, 100000.0,
                                   float(S["lot_usd"]), 1.0)
-        size_lots = c2.number_input("Quantity (lots) — Delta BTCUSD, 1 lot = 0.001 BTC", 1, 100000,
+        size_lots = c2.number_input("Quantity (lots) — XAUTUSD, 1 lot = 0.001 XAUT", 1, 100000,
                                     int(S.get("size_lots", 1)), 1)
-        st.caption("Delta data trades the **lot quantity** above, the same way the Delta app takes a quantity: "
-                   "1 lot = 0.001 BTC (about $59 at $59,000), 10 lots = 0.01 BTC. The USD figure is used only by "
-                   "the other providers, and the fee follows whichever size is actually traded.")
+        st.caption("Paper trades use the **lot quantity** above, the same way Delta takes a quantity: "
+                   "1 lot = 0.001 XAUT (about $3.6 at $3,600), 10 lots = 0.01 XAUT. The fee follows the traded size.")
         initial_balance_inr = c2.number_input("Initial balance (₹, applies on account reset)", 1000.0, 1_000_000_000.0,
                                               round(float(S["initial_balance"]) * INR, 0), 1000.0)
         initial_balance = float(initial_balance_inr) / INR
@@ -1219,8 +1218,7 @@ with tab_set:
                                        index=origins.index(S["allowed_origins"]))
         skip_inv = st.checkbox("Skip events that invalidate their level (breakout events)",
                                value=bool(S["skip_invalidated_events"]))
-        allow_usd = st.checkbox("Allow trading on USD data (Delta perp, Coinbase, Kraken)",
-                                value=bool(S["allow_usd_fallback"]))
+        allow_usd = True                     # gold candles are always USD quoted
         sleep_outside = st.checkbox("Let Render sleep outside the trade window (saves free hours; needs an outside "
                                     "pinger scheduled for Tue–Thu evenings)", value=bool(S["sleep_outside_window"]))
         use_sidebar = st.checkbox("Also save the current sidebar study settings for the trader", value=True)
@@ -1265,7 +1263,7 @@ with tab_set:
     st.caption(f"Trader currently uses: {S['interval']} candles · impulse ≥ {S['impulse_atr']}×ATR · "
                f"provider {S['provider']} · one position, flips on the opposite signal · "
                f"max hold {S['max_hold_bars'] or 'none'} · observe {S['forward_bars']} bars · "
-               f"{S.get('size_lots', 1)} lot(s) of 0.001 BTC on Delta · ${S['lot_usd']:,.0f} notional elsewhere · "
+               f"{S.get('size_lots', 1)} lot(s) of 0.001 XAUT · paper trading only · "
                f"₹{INR:,.2f}/$")
 
     with st.expander("🌐 The internet address this app uses (for the Delta whitelist)"):
@@ -1362,7 +1360,7 @@ with tab_set:
         with st.form("notify_form"):
             topic_new = st.text_input("Topic name (letters, numbers, - and _)",
                                       value=str(S.get("notify_topic") or ""),
-                                      placeholder="btc-trader-7f3k9x")
+                                      placeholder="gold-trader-7f3k9x")
             save_topic = st.form_submit_button("Save topic and send a test")
         if save_topic:
             clean = str(topic_new or "").strip()
