@@ -54,8 +54,28 @@ def wait_for_streamlit(proc, port, timeout=150):
     return False
 
 
+def _sleep_notice(s, url):
+    """Send one Telegram message before the app lets Render put it to sleep."""
+    try:
+        send = engine._notifier(s)
+        if send is None:
+            return
+        when = engine._fmt_ist(pd.Timestamp.now(tz="UTC"))
+        send("BTC trader: app is going to sleep",
+             "Nothing needs the app awake now, so Render will put it to sleep in about "
+             "15 minutes.\n\n"
+             "Your settings and trades are saved. Open this link to wake it, and it will "
+             "continue from the same point:\n"
+             f"{url}\n\n"
+             f"Time: {when}")
+        print("[pinger] sleep message sent", flush=True)
+    except Exception as exc:                                          # noqa: BLE001
+        print(f"[pinger] cannot send the sleep message: {exc}", flush=True)
+
+
 def pinger():
     url = os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    told_sleep = False
     while url:
         time.sleep(600)
         try:
@@ -63,7 +83,11 @@ def pinger():
             reason = engine.needs_awake(s, STORE.read("state") or {})
             if reason is None:                                        # everything stopped: let Render sleep
                 print("[pinger] nothing needs the app awake: not pinging", flush=True)
+                if not told_sleep:
+                    _sleep_notice(s, url)
+                    told_sleep = True
                 continue
+            told_sleep = False
             requests.get(url, timeout=20)
         except Exception as exc:                                      # noqa: BLE001
             print(f"[pinger] {exc}", flush=True)
